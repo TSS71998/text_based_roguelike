@@ -228,6 +228,13 @@ impl Ctx {
         (self.cell_w, self.cell_h)
     }
 
+    pub fn pixels_and_font(&mut self, layer: usize) -> Option<(&mut Framebuffer, &Font)> {
+        match self.layers.get_mut(layer) {
+            Some(Layer::Pixels { fb,.. }) => Some((fb, &self.font)),
+            _ => None
+        }
+    }
+
     pub fn pixels_mut(&mut self, layer: usize) -> Option<&mut Framebuffer> {
         match self.layers.get_mut(layer) {
             Some(Layer::Pixels { fb, .. }) => Some(fb),

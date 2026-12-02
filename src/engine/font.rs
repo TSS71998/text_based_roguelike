@@ -41,6 +41,11 @@ impl Font {
         })
     }
 
+    pub fn glyph_mask(&self, glyph: u16) -> &[bool] {
+        let n = self.glyph_w * self.glyph_h;
+        &self.masks[(glyph as usize & 255) * n..][..n]
+    }
+
     pub fn prepare_cell_size(&mut self, cell_w: usize, cell_h: usize) {
         self.cell_w = cell_w;
         self.cell_h = cell_h;

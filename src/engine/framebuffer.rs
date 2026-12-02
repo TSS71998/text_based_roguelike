@@ -100,13 +100,15 @@ impl Framebuffer {
         if src.width == 0 || src.height == 0 {
             return;
         }
+
+        let cols: Vec<usize> = (0..w.max(0) as usize).map(|c| c * src.width / w as usize).collect();
         if let Some((x0, y0, x1, y1)) = self.clip(x, y, w, h) {
             for row in y0..y1 {
                 let sy = ((row as i32 - y) as usize * src.height) / h as usize;
                 let src_row = &src.pixels[sy * src.width..(sy + 1) * src.width];
                 let dst_row = &mut self.pixels[row * self.width..(row + 1) * self.width];
                 for col in x0..x1 {
-                    dst_row[col] = src_row[((col as i32 - x) as usize * src.width) / w as usize];
+                    dst_row[col] = src_row[cols[(col as i32 - x) as usize]];
                 }
             }
         }
@@ -162,11 +164,10 @@ impl Framebuffer {
     }
 
     pub fn write_rgba(&self, out: &mut Vec<u8>) {
-        out.clear();
-        out.reserve(self.pixels.len() * 4);
-        for &p in &self.pixels {
-            out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]);
-        }
+        out.resize(self.pixels.len() * 4, 0);
+        for (o, &p) in out.chunks_exact_mut(4).zip(&self.pixels) {
+            o.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]);
+         }
     }
 
     pub fn to_png(&self) -> Vec<u8> {
