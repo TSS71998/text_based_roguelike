@@ -177,6 +177,7 @@ impl <'a> View<'a> {
             TileType::Road => &t.cobble,
             TileType::Grass => &t.grass,
             TileType::ShallowWater | TileType::DeepWater => &t.water,
+            TileType::WoodFloor | TileType::Bridge => &t.planks_floor,
             TileType::Gravel => &t.gravel,
             TileType::DownStairs => &t.stairs_down,
             TileType::UpStairs => &t.stairs_up,
@@ -270,7 +271,7 @@ fn draw_floor_and_ceiling(v: &View, fb: &mut Framebuffer) {
         let dist = proj * 0.5 / p;
         let fade = fade_at(dist, v.theme);
         let (step_x, step_y) = (dist * (right.0 - left.0) / w as f32, dist * (right.1 - left.1) / w as f32);
-        let (mut fx, mut fy) = (v.pos.0 + dist * left.0 + step_x * 0.5, v.pos.1 + dist * left.1 + step_x * 0.5);
+        let (mut fx, mut fy) = (v.pos.0 + dist * left.0 + step_x * 0.5, v.pos.1 + dist * left.1 + step_y * 0.5);
         let ceil_y = h - 1 - y;
         let sky_row = sky.as_ref().map(|s| sky_gradient(ceil_y, horizon, s));
 
@@ -426,6 +427,17 @@ fn cast(v: &View, ray: (f32, f32)) -> Option<Hit> {
     None
 }
 
+/// Where a world point appears: (distance ahead, screen x of its centre), or `None` if it is
+/// behind (or almost on top of) the camera. Inverts the camera matrix `[plane dir]`.
+fn project(v: &View, point: (f32, f32), width: f32) -> Option<(f32, f32)> {
+    let (rx, ry) = (point.0 - v.pos.0, point.1 - v.pos.1);
+    let inv_det = 1.0 / (v.plane.0 * v.dir.1 - v.dir.0 * v.plane.1);
+    let across = inv_det * (v.dir.1 * rx - v.dir.0 * ry);
+    let depth = inv_det * (-v.plane.1 * rx + v.plane.0 * ry);
+    (depth >= 0.2).then(|| (depth, (width / 2.0) * (1.0 + across / depth)))
+}
+
+/// Creatures and items as billboards of their glyphs, standing on the floor.
 fn draw_sprites(v: &View, ecs: &World, presentation: Option<&Presentation>, player: Entity, fb: &mut Framebuffer, font: &Font, zbuf: &[f32]) {
     let (w, h) = (fb.width as i32, fb.height as i32);
     let proj = projection(fb);
@@ -436,7 +448,6 @@ fn draw_sprites(v: &View, ecs: &World, presentation: Option<&Presentation>, play
     let hidden = ecs.read_storage::<Hidden>();
     let doors = ecs.read_storage::<Door>();
 
-    let inv_det = 1.0 / (v.plane.0 * v.dir.1 - v.dir.0 * v.plane.1);
     let mut sprites: Vec<(f32, f32, Entity, &Renderable, usize)> = Vec::new();
     for (e, pos, r, _, _) in (&entities, &positions, &renderables, !&hidden, !&doors).join() {
         if e == player {
@@ -447,20 +458,14 @@ fn draw_sprites(v: &View, ecs: &World, presentation: Option<&Presentation>, play
             continue;
         }
         let (sx, sy) = presentation.and_then(|p| p.visual_pos(e)).unwrap_or((pos.x as f32, pos.y as f32));
-        let (rx, ry) = (sx + 0.5 - v.pos.0, sy + 0.5 - v.pos.1);
-        let tx = inv_det * (v.plane.1 * rx - v.plane.0 * ry);
-        let depth = inv_det * (-v.plane.1 * rx + v.plane.0 * ry);
-        if depth < 0.2 {
-            continue;
-        }
-        let screen_x = (w as f32 / 2.0) * (1.0 + tx / depth);
+        let Some((depth, screen_x)) = project(v, (sx + 0.5, sy + 0.5), w as f32) else { continue };
         sprites.push((depth, screen_x, e, r, idx));
     }
     sprites.sort_by(|a, b| b.0.total_cmp(&a.0));
 
     let (gw, gh) = (font.glyph_w, font.glyph_h);
     for (depth, screen_x, e, r, idx) in sprites {
-        let scale = if r.render_order >= 3 { 0.38 } else { 0.72 };
+        let scale = if r.render_order >= 2 { 0.38 } else { 0.72 };
         let size = proj * scale / depth;
         let floor_y = horizon + proj * 0.5 / depth;
         let (top, left) = (floor_y - size, screen_x - size / 2.0);
@@ -550,6 +555,25 @@ mod tests {
         let v = view(&map, (5.5, 5.5), Direction::East);
         let hit = cast(&v, v.dir).unwrap();
         assert!((hit.dist - 3.5).abs() < 1e-4 && !hit.door && hit.side == 0);
+    }
+
+    #[test]
+    fn sprites_project_to_where_their_ray_points() {
+        let map = test_map();
+        for facing in Direction::ALL {
+            let v = view(&map, (5.5, 5.5), facing);
+            // Straight ahead: centre of the screen, at its distance.
+            let (depth, x) = project(&v, (5.5 + v.dir.0 * 3.0, 5.5 + v.dir.1 * 3.0), 384.0).unwrap();
+            assert!((depth - 3.0).abs() < 1e-3 && (x - 192.0).abs() < 1e-2, "{facing:?}: {depth} {x}");
+            // Along the right edge ray (dir + plane): the right edge of the screen.
+            let (_, x) = project(&v, (5.5 + (v.dir.0 + v.plane.0) * 2.0, 5.5 + (v.dir.1 + v.plane.1) * 2.0), 384.0).unwrap();
+            assert!((x - 384.0).abs() < 1e-2, "{facing:?}: right edge at {x}");
+            // Halfway to the left edge: a quarter of the way across.
+            let (_, x) = project(&v, (5.5 + (v.dir.0 - v.plane.0 * 0.5) * 2.0, 5.5 + (v.dir.1 - v.plane.1 * 0.5) * 2.0), 384.0).unwrap();
+            assert!((x - 96.0).abs() < 1e-2, "{facing:?}: {x}");
+            // Behind the camera: not drawn.
+            assert!(project(&v, (5.5 - v.dir.0 * 2.0, 5.5 - v.dir.1 * 2.0), 384.0).is_none());
+        }
     }
 
     #[test]

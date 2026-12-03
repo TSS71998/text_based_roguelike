@@ -56,13 +56,35 @@ pub fn clear_layers(ctx: &mut Ctx) {
         ctx.set_active_console(layer);
         ctx.cls();
     }
+    // Hidden until the first-person view draws this frame. Screens that skip the world
+    // (main menu, game over, map generation) would otherwise show a blank, black 3D layer.
+    ctx.set_layer_visible(VIEW3D_LAYER, false);
     ctx.set_active_console(UI_LAYER);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_hides_the_3d_layer() {
+        let builder = crate::engine::CtxBuilder::new(80, 60)
+            .with_tile_dimensions(16, 16)
+            .with_font(include_bytes!("../../resources/terminal8x8.png"), 8, 8)
+            .with_scanlines(true);
+        let mut ctx = LAYERS.iter().fold(builder, |b, &k| b.with_layer(k)).build().unwrap();
+        // A first-person frame, then a frame of a screen that doesn't draw the world.
+        ctx.set_layer_visible(VIEW3D_LAYER, true);
+        clear_layers(&mut ctx);
+        let s = ctx.render();
+        // Hidden: the old 3D area gets the CRT background glow like the rest, not plain black.
+        assert_ne!(s.get(16 * 10, 16 * 10), 0, "old 3D area left black");
+    }
 }
 
 pub fn render_world(ecs: &World, ctx: &mut Ctx) {
     match effective_view(ecs) {
         ViewMode::TopDown => {
-            ctx.set_layer_visible(VIEW3D_LAYER, false);
             if let Some(mut cam) = ecs.try_fetch_mut::<first_person::Camera>() {
                 cam.invalidate();
             }
