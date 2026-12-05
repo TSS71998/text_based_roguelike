@@ -224,6 +224,15 @@ impl Corners {
     }
 }
 
+/// Light reaching a surface `height` above the floor (Q8): full up to the standard ceiling
+/// height, then falling off, so tall walls and high vaults fade into the dark instead of
+/// being lit like the floor.
+#[inline]
+fn height_falloff(height: f32) -> u32 {
+    let over = (height - 1.0).max(0.0);
+    (256.0 / (1.0 + over * 0.9)) as u32
+}
+
 #[inline]
 fn edge_shade(above_floor: f32, below_ceiling: f32) -> u32 {
     let near_floor = (1.0 - above_floor / 0.28).clamp(0.0, 1.0);
@@ -622,14 +631,14 @@ fn draw_column(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, x: usize)
         let there = v.cells[next];
         if v.solid(next) {
             let span = (top, bottom);
-            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, false), span, (here.floor, here.ceil));
+            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, false), span, (here.floor, here.ceil), here.floor);
             return;
         }
         if there.floor > here.floor {
             // Riser of a step up (or the side of a block under the sky).
             let y_step = f.y_of(v, there.floor, far);
             let span = (y_step.max(top), f.y_of(v, here.floor, far).min(bottom));
-            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, true), span, (here.floor, f32::INFINITY));
+            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, true), span, (here.floor, f32::INFINITY), here.floor);
             bottom = bottom.min(y_step);
         }
         if there.ceil < here.ceil {
@@ -638,7 +647,7 @@ fn draw_column(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, x: usize)
             let y_drop = f.y_of(v, there.ceil, far);
             let span = (f.y_of(v, upper, far).max(top), y_drop.min(bottom));
             let corner = if here.ceil.is_finite() { here.ceil } else { f32::INFINITY };
-            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, false), span, (f32::NEG_INFINITY, corner));
+            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, false), span, (f32::NEG_INFINITY, corner), here.floor);
             top = top.max(y_drop);
         }
         if top >= bottom {
@@ -658,7 +667,9 @@ fn flat_pixel(v: &View, f: &Frame, cell: usize, (cx, cy): (i32, i32), (wx, wy): 
     let (wu, wv) = ((fu * 256.0) as u32, (fv * 256.0) as u32);
     let fade = f.fade(d);
     if ceiling {
-        s.ceil.map_or(0, |tex| v.surface(tex.at(u, tv), s, cx, cy, wu, wv, fade * 4 / 5))
+        let c = v.cells[cell];
+        let dim = [height_falloff(c.ceil - c.floor); 3];
+        s.ceil.map_or(0, |tex| v.surface(shade_q(tex.at(u, tv), dim), s, cx, cy, wu, wv, fade * 4 / 5))
     } else {
         let texel = if s.water { s.floor.at(u + f.flow.0, tv + f.flow.1) } else { s.floor.at(u, tv) };
         let p = v.surface(texel, s, cx, cy, wu, wv, fade);
@@ -669,9 +680,10 @@ fn flat_pixel(v: &View, f: &Frame, cell: usize, (cx, cy): (i32, i32), (wx, wy): 
 /// A wall face on the boundary just crossed, belonging to tile `idx`, drawn into the rows
 /// `span` of the column. Its texture is pinned to world heights, so faces line up across
 /// tiles. `corners` = (height of a floor it meets, height of a ceiling it meets), for the
-/// darkening in those corners (infinite where there is none).
+/// darkening in those corners (infinite where there is none). `base` = the floor height on the
+/// camera's side, for the fall-off of light with height.
 #[allow(clippy::too_many_arguments)]
-fn draw_wall(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, cross: &Crossing, idx: usize, tex: &Texture, span: (f32, f32), corners: (f32, f32)) {
+fn draw_wall(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, cross: &Crossing, idx: usize, tex: &Texture, span: (f32, f32), corners: (f32, f32), base: f32) {
     let rows = f.rows(span.0, span.1);
     if rows.is_empty() {
         return;
@@ -700,7 +712,7 @@ fn draw_wall(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, cross: &Cro
         let z = v.eye - (y as f32 + 0.5 - f.horizon) * dz;
         let row = (((-z).rem_euclid(1.0) * SIZE as f32) as usize).min(SIZE - 1);
         let texel = tex.at(u, row);
-        let k = edge_shade(z - corners.0, corners.1 - z);
+        let k = (edge_shade(z - corners.0, corners.1 - z) * height_falloff(z - base)) >> 8;
         col[y] = match lit {
             Lit::Unknown => 0,
             Lit::Remembered => fog_q(grey_q(texel, (REMEMBERED * ((k * corner_dark) >> 8) as f32) as u32), v.fog, fade),
@@ -886,7 +898,7 @@ fn draw_billboards(v: &View, fb: &mut Framebuffer, font: &Font, zbuf: &[f32], bi
             }
             BillboardKind::Text { text, color, progress } => {
                 let n = text.chars().count();
-                let (size, centre_x, top) = text_layout(d, b.screen_x, *progress, n, proj, horizon, fb.width as f32);
+                let (size, centre_x, top) = text_layout(d, b.screen_x, *progress, n, proj, at_height(b, 0.85), fb.width as f32);
                 let a = ((1.0 - progress * progress) * 256.0) as u32;
                 let c = pack(*color);
                 for (i, ch) in text.chars().enumerate() {
@@ -899,12 +911,12 @@ fn draw_billboards(v: &View, fb: &mut Framebuffer, font: &Font, zbuf: &[f32], bi
     }
 }
 
-fn text_layout(d: f32, screen_x: f32, progress: f32, chars: usize, proj: f32, horizon: f32, width: f32) -> (f32, f32, f32) {
+fn text_layout(d: f32, screen_x: f32, progress: f32, chars: usize, proj: f32, head_y: f32, width: f32) -> (f32, f32, f32) {
     let size = (proj * 0.24 / d).min(TEXT_MAX_PX);
     let rise = (proj * 0.45 / d).min(size * 1.5);
     // Bottom edge at the start: head height (0.85 tiles up), pushed down if the full rise
     // would end above the margin.
-    let start = (horizon + proj * (0.5 - 0.85) / d).max(TEXT_TOP_MARGIN + size + rise);
+    let start = head_y.max(TEXT_TOP_MARGIN + size + rise);
     let top = start - rise * progress - size;
     let half = chars as f32 * size * 0.8 / 2.0;
     let centre_x = if 2.0 * half >= width { width / 2.0 } else { screen_x.clamp(half, width - half) };
@@ -932,12 +944,13 @@ fn glyph_billboard(fb: &mut Framebuffer, font: &Font, zbuf: &[f32], depth: f32, 
             continue;
         }
         for x in x0..x1 {
-            if depth >= zbuf[x as usize] {
+            let i = (y * fw + x) as usize;
+            if depth >= zbuf[i] {
                 continue;
             }
             let gx = (((x as f32 + 0.5 - left) / w) * gw as f32) as usize;
             if gx < gw && mask[gy * gw + gx] {
-                let p = &mut fb.pixels[(y * fw + x) as usize];
+                let p = &mut fb.pixels[i];
                 *p = if alpha >= 256 { color } else { blend(*p, color, alpha as f32 / 256.0) };
             }
         }
@@ -951,13 +964,14 @@ fn glow_disc(fb: &mut Framebuffer, zbuf: &[f32], depth: f32, cx: f32, cy: f32, r
     let (y0, y1) = ((cy - radius).max(0.0) as i32, ((cy + radius).ceil() as i32).min(fh));
     for y in y0..y1 {
         for x in x0..x1 {
-            if depth >= zbuf[x as usize] {
+            let i = (y * fw + x) as usize;
+            if depth >= zbuf[i] {
                 continue;
             }
             let (dx, dy) = ((x as f32 + 0.5 - cx) / radius, (y as f32 + 0.5 - cy) / radius);
             let e = 1.0 - (dx * dx + dy * dy);
             if e > 0.0 {
-                let p = &mut fb.pixels[(y * fw + x) as usize];
+                let p = &mut fb.pixels[i];
                 *p = add_q(*p, color, (e * e * strength as f32) as u32);
             }
         }
@@ -1190,6 +1204,37 @@ mod tests {
         let (_, _, start) = text_layout(1.0, 192.0, 0.0, 4, proj, head, w);
         let (_, _, end) = text_layout(1.0, 192.0, 1.0, 4, proj, head, w);
         assert!(end < start);
+    }
+
+    #[test]
+    fn sprites_show_under_a_ceiling() {
+        // Indoors the top screen row is ceiling right above the camera: a sprite further
+        // away must still be drawn wherever nothing nearer covers it.
+        let map = test_map();
+        let v = flat(&map, (5.5, 5.5), Direction::North);
+        let mut fb = Framebuffer::new(384, 352);
+        let zbuf = draw_world(&v, &mut fb);
+        let before = fb.clone();
+        let font = crate::engine::font::Font::from_png(include_bytes!("../../resources/terminal8x8.png"), 8, 8).unwrap();
+        let world = (5.5, 3.5);
+        let (depth, screen_x) = project(&v, world, 384.0).unwrap();
+        let sprite = Billboard {
+            depth,
+            screen_x,
+            world,
+            floor: v.floor_at(world),
+            kind: BillboardKind::Sprite { glyph: 219, color: RGB::from_f32(1.0, 0.0, 0.0), item: false, flash: 0.0, bob: 0.0 },
+        };
+        draw_billboards(&v, &mut fb, &font, &zbuf, std::slice::from_ref(&sprite));
+        let changed = fb.pixels.iter().zip(&before.pixels).filter(|(a, b)| a != b).count();
+        assert!(changed > 500, "only {changed} sprite pixels drawn");
+    }
+
+    #[test]
+    fn light_falls_off_above_the_standard_ceiling_height() {
+        assert_eq!(height_falloff(0.0), 256);
+        assert_eq!(height_falloff(1.0), 256, "standard rooms look as they did");
+        assert!(height_falloff(1.5) < 256 && height_falloff(2.5) < height_falloff(1.5));
     }
 
     #[test]
