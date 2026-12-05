@@ -17,6 +17,7 @@ pub enum Action {
     SaveAndQuit,
     CheatMenu,
     ToggleView,
+    ToggleMiniMap
 }
 
 pub fn action_for_key(key: Key, view: ViewMode) -> Option<Action> {
@@ -56,6 +57,7 @@ pub fn action_for_key(key: Key, view: ViewMode) -> Option<Action> {
         Key::Escape => Some(Action::SaveAndQuit),
         Key::Backslash => Some(Action::CheatMenu),
         Key::Tab => Some(Action::ToggleView),
+        Key::M => Some(Action::ToggleMiniMap),
         _ => None,
     })
 }
@@ -102,6 +104,7 @@ mod tests {
             assert_eq!(action_for_key(Key::I, view), Some(Action::Inventory));
             assert_eq!(action_for_key(Key::Key3, view), Some(Action::UseHotkey(2)));
             assert_eq!(action_for_key(Key::Tab, view), Some(Action::ToggleView));
+            assert_eq!(action_for_key(Key::M, view), Some(Action::ToggleMiniMap));
             assert_eq!(action_for_key(Key::F5, view), None);
         }
     }

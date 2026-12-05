@@ -311,7 +311,7 @@ pub struct Herbivore {}
 pub struct OtherLevelPosition {
     pub x: i32,
     pub y: i32,
-    pub depth: i32,
+    pub area: crate::map::AreaId,
 }
 
 #[derive(Component, Serialize, Deserialize, Clone)]

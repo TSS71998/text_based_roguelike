@@ -1,4 +1,4 @@
-use crate::map::{Map, TileType};
+use crate::map::{heights, AreaId, Map, TileType};
 
 const MAX_TILES: usize = 1 << 24;
 
@@ -225,6 +225,22 @@ pub fn write_map(w: &mut ByteWriter, map: &Map) {
     w.bits(&map.revealed_tiles);
     w.bits(&map.visible_tiles);
     w.bits(&map.bloodstains);
+    w.varint(u64::from(map.area.0));
+    w.varint(map.cells.len() as u64);
+    for c in &map.cells {
+        w.varint_i(height_code(c.floor));
+        w.varint_i(height_code(c.ceil));
+    }
+}
+
+const SKY_CODE: i64 = i16::MAX as i64;
+
+fn height_code(h: f32) -> i64 {
+    if h.is_infinite() { SKY_CODE } else { (h / heights::STEP).round() as i64}
+}
+
+fn height_from_code(code: i64) -> f32 {
+    if code == SKY_CODE { heights::SKY } else { code as f32 * heights::STEP }
 }
 
 pub fn read_map(r: &mut ByteReader) -> DecodeResult<Map> {
@@ -244,6 +260,17 @@ pub fn read_map(r: &mut ByteReader) -> DecodeResult<Map> {
     let revealed_tiles = r.bits(count)?;
     let visible_tiles = r.bits(count)?;
     let bloodstains = r.bits(count)?;
+    let area = AreaId(u32::try_from(r.varint()?).map_err(|_| Corrupt("bad area id"))?);
+    let cell_count = r.usize()?;
+    if cell_count != 0 && cell_count != count {
+        return Err(Corrupt("height count does not match the map"));
+    }
+    let mut cells = Vec::with_capacity(cell_count);
+    for _ in 0..cell_count {
+        let floor = height_from_code(r.varint_i()?);
+        let ceil = height_from_code(r.varint_i()?);
+        cells.push(heights::Cell { floor, ceil} );
+    }
 
     Ok(Map {
         tiles,
@@ -257,6 +284,8 @@ pub fn read_map(r: &mut ByteReader) -> DecodeResult<Map> {
         name,
         outdoors,
         light: vec![crate::engine::RGB::from_f32(0.0, 0.0, 0.0); count],
+        area,
+        cells
     })
 }
 
@@ -314,5 +343,19 @@ mod tests {
         }
         let back = read_map(&mut ByteReader::new(&w.buf)).unwrap();
         assert!(back.tiles == map.tiles && back.revealed_tiles == map.revealed_tiles);
+    }
+
+    #[test]
+    fn area_ids_and_heights_round_trip() {
+        let mut map = Map::new(2, 4, 3, "Heights");
+        map.area = AreaId(7);
+        map.cells = (0..12)
+            .map(|i| heights::Cell { floor: i as f32 * heights::STEP - 0.5, ceil: if i % 3 == 0 { heights::SKY } else { 1.25 + i as f32 * heights::STEP } })
+            .collect();
+        let mut w = ByteWriter::default();
+        write_map(&mut w, &map);
+        let back = read_map(&mut ByteReader::new(&w.buf)).unwrap();
+        assert_eq!(back.area, AreaId(7));
+        assert_eq!(back.cells, map.cells);
     }
 }

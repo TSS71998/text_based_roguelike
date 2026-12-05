@@ -3,7 +3,7 @@ use crate::engine::{Ctx, LayerKind};
 use specs::prelude::*;
 
 pub mod first_person;
-mod heights;
+pub mod minimap;
 pub mod textures;
 pub mod top_down;
 
@@ -15,24 +15,37 @@ pub const UI_LAYER: usize = 3;
 pub const LAYERS: [LayerKind; 4] = [
     LayerKind::Simple,
     LayerKind::Pixels {
-        x: VIEWPORT.0,
-        y: VIEWPORT.1,
-        w: VIEWPORT.2,
-        h: VIEWPORT.3,
-        width: 384,
-        height: 352,
+        x: FP_VIEWPORT.0,
+        y: FP_VIEWPORT.1,
+        w: FP_VIEWPORT.2,
+        h: FP_VIEWPORT.3,
+        width: VIEW3D_SIZE.0,
+        height: VIEW3D_SIZE.0,
     },
     LayerKind::Fancy,
     LayerKind::Sparse,
 ];
 
 pub const VIEWPORT: (i32, i32, i32, i32) = (1, 1, 48, 44);
+pub const FP_VIEWPORT: (i32, i32, i32, i32) = (1, 1, 78, 44);
+pub const VIEW3D_SIZE: (usize, usize) = (624, 352);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode {
-    #[default]
     TopDown,
+    #[default]
     FirstPerson,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Minimap {
+    pub visible: bool
+}
+
+impl Default for Minimap {
+    fn default() -> Self {
+        Minimap { visible: true }
+    }
 }
 
 impl ViewMode {

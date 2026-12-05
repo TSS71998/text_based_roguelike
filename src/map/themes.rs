@@ -1,6 +1,29 @@
 use super::{Map, TileType};
 use crate::engine::RGB;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Theme {
+    Town,
+    Forest,
+    Cavern,
+    Dungeon
+}
+
+impl Theme {
+    pub fn for_depth(depth: i32) -> Theme {
+        match depth {
+            1 => Theme::Town,
+            2 => Theme::Forest,
+            3 => Theme::Cavern,
+            _ => Theme::Dungeon
+        }
+    }
+
+    pub fn has_sky(self) -> bool {
+        matches!(self, Theme::Town | Theme::Forest)
+    }
+}
+
 pub fn tile_glyph(idx: usize, map: &Map) -> (crate::engine::FontCharType, RGB, RGB) {
     let (glyph, mut fg, mut bg) = match map.depth {
         3 => get_limestone_cavern_glyph(idx, map),

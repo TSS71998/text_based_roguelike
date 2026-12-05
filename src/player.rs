@@ -335,6 +335,11 @@ fn perform(gs: &mut State, action: Action) -> RunState {
             }
             RunState::AwaitingInput
         }
+        Action::ToggleMiniMap => {
+            let mut minimap = gs.ecs.write_resource::<crate::render::Minimap>();
+            minimap.visible = !minimap.visible;
+            RunState::AwaitingInput
+        }
         Action::UseHotkey(n) => use_consumable_hotkey(gs, n),
         Action::PickUp => {
             get_item(&mut gs.ecs);

@@ -504,6 +504,7 @@ fn main() -> crate::engine::BError {
     gs.ecs.insert(presentation::Events::default());
     gs.ecs.insert(presentation::Presentation::default());
     gs.ecs.insert(render::ViewMode::default());
+    gs.ecs.insert(render::Minimap::default());
     gs.ecs.insert(render::first_person::Camera::default());
     gs.ecs.insert(rex_assets::RexAssets::new());
 

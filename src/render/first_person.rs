@@ -1,14 +1,18 @@
-use super::heights::{self, Cell, EYE};
+use crate::map::heights::{self, Cell, EYE};
 use super::textures::{self, Texture, Textures, SIZE};
-use super::{UI_LAYER, VIEW3D_LAYER, VIEWPORT};
+use super::{FP_VIEWPORT, UI_LAYER, VIEW3D_LAYER};
 use crate::engine::framebuffer::{blend, pack};
 use crate::engine::{font::Font, framebuffer::Framebuffer, Ctx, Direction, Point, RGB, RGBA};
 use crate::presentation::{EffectKind, Presentation};
-use crate::{tile_def, Door, Facing, Hidden, Map, ParticleLifetime, Position, Renderable, TileShape, TileType};
+use crate::{tile_def, Door, Facing, Hidden, Map, ParticleLifetime, Position, Renderable, Theme, TileShape, TileType};
 use specs::prelude::*;
 use std::f32::consts::{PI, TAU};
 
+/// Half-width of the view plane on a 384x352 view (a 66 degree field of view).
 const PLANE: f32 = 0.66;
+/// Half-height of the view plane, the same on every view size: a wider view sees more to
+/// the sides rather than zooming in (about 94 degrees across on the 624x352 view).
+const V_TAN: f32 = PLANE * 352.0 / 384.0;
 const MAX_STEPS: usize = 64;
 const EYE_RATE: f32 = 10.0;
 const TURN_RATE: f32 = 14.0;
@@ -34,28 +38,7 @@ impl Camera  {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Theme {
-    Town,
-    Forest,
-    Cavern,
-    Dungeon
-}
-
 impl Theme {
-    fn for_depth(depth: i32) -> Theme {
-        match depth {
-            1 => Theme::Town,
-            2 => Theme::Forest,
-            3 => Theme::Cavern,
-            _ => Theme::Dungeon
-        }
-    }
-
-    fn has_sky(self) -> bool {
-        matches!(self, Theme::Town | Theme::Forest)
-    }
-
     fn fade_distance(self) -> f32 {
         if self.has_sky() { 22.0 } else { 14.0 }
     }
@@ -198,20 +181,13 @@ impl Corners {
         cy as usize * self.stride + cx as usize
     }
 
-    #[inline]
-    fn floor_light(&self, tx: i32, ty: i32, wu: u32, wv: u32) ->  Q3 {
+    #[cfg(test)]
+    fn floor_light(&self, tx: i32, ty: i32, wu: u32, wv: u32) -> Q3 {
         let c = self.at(tx, ty);
         let (a, b, d, e) = (self.floor[c], self.floor[c + 1], self.floor[c + self.stride], self.floor[c + self.stride + 1]);
         [bilerp(a[0], b[0], d[0], e[0], wu, wv), bilerp(a[1], b[1], d[1], e[1], wu, wv), bilerp(a[2], b[2], d[2], e[2], wu, wv)]
     }
 
-    #[inline]
-    fn floor_occlusion(&self, tx: i32, ty: i32, wu: u32, wv: u32) -> u32 {
-        let c = self.at(tx, ty);
-        let o = &self.occlusion;
-        bilerp(o[c], o[c + 1], o[c + self.stride], o[c + self.stride + 1], wu, wv)
-    }
- 
     fn light_at(&self, x: f32, y: f32, w: i32, h: i32) -> Q3 {
         let (tx, ty) = (x.floor() as i32, y.floor() as i32);
         if tx < 0 || ty < 0 || tx >= w || ty >= h {
@@ -253,6 +229,7 @@ struct View<'a> {
     eye: f32,
     dir: (f32, f32),
     plane: (f32, f32),
+    plane_half: f32,
     angle: f32,
     time: f32
 }
@@ -267,7 +244,7 @@ impl<'a> View<'a> {
             lit,
             shades: Vec::new(),
             corners,
-            cells: heights::build(map, theme),
+            cells: area_cells(map, theme),
             theme,
             fog: theme.fog(),
             tex: textures::get(),
@@ -275,6 +252,7 @@ impl<'a> View<'a> {
             eye: 0.0,
             dir: (angle.cos(), angle.sin()),
             plane: (-angle.sin() * PLANE, angle.cos() * PLANE),
+            plane_half: PLANE,
             angle,
             time,
         };
@@ -292,6 +270,13 @@ impl<'a> View<'a> {
             })
             .collect();
         v
+    }
+
+    fn aim(&mut self, angle: f32, w: usize, h: usize) {
+        self.angle = angle;
+        self.plane_half = V_TAN * w as f32 / h as f32;
+        self.dir = (angle.cos(), angle.sin());
+        self.plane = (-angle.sin() * self.plane_half, angle.cos() * self.plane_half);
     }
 
     fn idx(&self, x: i32, y: i32) -> Option<usize> {
@@ -346,19 +331,18 @@ impl<'a> View<'a> {
             Theme::Dungeon => Some(&self.tex.ceiling_stone),
         }
     }
+}
 
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn surface(&self, texel: u32, t: &TileShade, tx: i32, ty: i32, wu: u32, wv: u32, fade: u32) -> u32 {
-        match t.lit {
-            Lit::Unknown => 0,
-            Lit::Remembered => {
-                let o = self.corners.floor_occlusion(tx, ty, wu, wv);
-                fog_q(grey_q(texel, (REMEMBERED * o as f32) as u32), self.fog, fade)
+fn area_cells(map: &Map, theme: Theme) -> Vec<Cell> {
+    let mut cells = if map.cells.len() == map.tiles.len() { map.cells.clone() } else { heights::build(map, theme) };
+    if theme.has_sky() {
+        for (i, blocked) in map.view_blocked.iter().enumerate() {
+            if *blocked && !tile_def(map.tiles[i]).opaque {
+                cells[i] = heights::closed_door(map, &cells, i);
             }
-            Lit::Seen(_) => fog_q(shade_q(texel, self.corners.floor_light(tx, ty, wu, wv)), self.fog, fade),
         }
     }
+    cells
 }
 
 fn tile_lighting(map: &Map) -> Vec<Lit> {
@@ -404,17 +388,19 @@ pub fn render(ecs: &World, ctx: &mut Ctx) {
         c.eye += (view.eye - c.eye) * (1.0 - (-EYE_RATE * dt).exp());
         c.time += dt;
         view.angle = c.angle;
-        view.dir = (c.angle.cos(), c.angle.sin());
-        view.plane = (-c.angle.sin() * PLANE, c.angle.cos() * PLANE);
         view.eye = c.eye;
         view.time = c.time;
     }
 
     if let Some((fb, font)) = ctx.pixels_and_font(VIEW3D_LAYER) {
+        view.aim(view.angle, fb.width, fb.height);
         let zbuf = draw_world(&view, fb);
         let billboards = collect_billboards(&view, ecs, presentation.as_deref(), player, fb.width as f32);
         draw_shadows(&view, fb, &zbuf, &billboards);
         draw_billboards(&view, fb, font, &zbuf, &billboards);
+        if ecs.try_fetch::<super::Minimap>().is_none_or(|m| m.visible) {
+            super::minimap::draw(ecs, fb, facing);
+        }
     }
     drop(presentation);
     ctx.set_layer_visible(VIEW3D_LAYER, true);
@@ -422,7 +408,7 @@ pub fn render(ecs: &World, ctx: &mut Ctx) {
 }
 
 fn projection(fb: &Framebuffer) -> f32 {
-    (fb.width as f32 / 2.0) / PLANE
+    (fb.width as f32 / 2.0) / V_TAN
 }
 
 fn draw_world(v: &View, fb: &mut Framebuffer) -> Vec<f32> {
@@ -598,12 +584,7 @@ fn draw_column(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, x: usize)
             let k = f.proj * (v.eye - here.floor);
             let y_far = f.horizon + k / far;
             let y_near = if near > 0.0 { f.horizon + k / near } else { f32::INFINITY };
-            for y in f.rows(y_far.max(top), y_near.min(bottom)) {
-                let d = k * f.inv_row[y];
-                let p = flat_pixel(v, f, cell, (cx, cy), (v.pos.0 + ray.0 * d, v.pos.1 + ray.1 * d), d, false);
-                col[y] = p;
-                dcol[y] = d;
-            }
+            flat_span(v, f, col, dcol, cell, (cx, cy), ray, k, f.rows(y_far.max(top), y_near.min(bottom)), false);
             bottom = bottom.min(y_far);
         }
         // And its ceiling.
@@ -611,12 +592,7 @@ fn draw_column(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, x: usize)
             let k = f.proj * (here.ceil - v.eye);
             let y_far = f.horizon - k / far;
             let y_near = if near > 0.0 { f.horizon - k / near } else { f32::NEG_INFINITY };
-            for y in f.rows(y_near.max(top), y_far.min(bottom)) {
-                let d = -k * f.inv_row[y];
-                let p = flat_pixel(v, f, cell, (cx, cy), (v.pos.0 + ray.0 * d, v.pos.1 + ray.1 * d), d, true);
-                col[y] = p;
-                dcol[y] = d;
-            }
+            flat_span(v, f, col, dcol, cell, (cx, cy), ray, -k, f.rows(y_near.max(top), y_far.min(bottom)), true);
             top = top.max(y_far);
         }
         if top >= bottom {
@@ -658,22 +634,79 @@ fn draw_column(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, x: usize)
     }
 }
 
-/// One floor or ceiling pixel of tile `cell` at world point `(wx, wy)`, distance `d`.
-#[inline]
-fn flat_pixel(v: &View, f: &Frame, cell: usize, (cx, cy): (i32, i32), (wx, wy): (f32, f32), d: f32, ceiling: bool) -> u32 {
+/// Draws one tile's floor (or ceiling) into the rows `rows` of a column. What is the same
+/// across the tile (its texture, how it is lit, the light at its four corners) is worked out
+/// once here, so the per-pixel loop only finds the texel and blends the light: this is the
+/// hottest loop in the renderer. `k` turns a row into a distance (`k * inv_row[y]`).
+#[allow(clippy::too_many_arguments)]
+fn flat_span(v: &View, f: &Frame, col: &mut [u32], dcol: &mut [f32], cell: usize, (cx, cy): (i32, i32), ray: (f32, f32), k: f32, rows: std::ops::Range<usize>, ceiling: bool) {
     let s = &v.shades[cell];
-    let (fu, fv) = ((wx - cx as f32).clamp(0.0, 0.999), (wy - cy as f32).clamp(0.0, 0.999));
-    let (u, tv) = ((fu * SIZE as f32) as usize, (fv * SIZE as f32) as usize);
-    let (wu, wv) = ((fu * 256.0) as u32, (fv * 256.0) as u32);
-    let fade = f.fade(d);
-    if ceiling {
+    let tex = match (ceiling, s.ceil) {
+        (false, _) => s.floor,
+        (true, Some(t)) => t,
+        (true, None) => return
+    };
+    let flow = if s.water && !ceiling { f.flow } else { (0, 0) };
+    let deep = s.deep && !ceiling;
+    let (fade_scale, dim) = if ceiling {
         let c = v.cells[cell];
-        let dim = [height_falloff(c.ceil - c.floor); 3];
-        s.ceil.map_or(0, |tex| v.surface(shade_q(tex.at(u, tv), dim), s, cx, cy, wu, wv, fade * 4 / 5))
+        (205, height_falloff(c.ceil - c.floor))
     } else {
-        let texel = if s.water { s.floor.at(u + f.flow.0, tv + f.flow.1) } else { s.floor.at(u, tv) };
-        let p = v.surface(texel, s, cx, cy, wu, wv, fade);
-        if s.deep { shade_q(p, [154, 154, 192]) } else { p }
+        (256, 256)
+    };
+    let c = v.corners.at(cx, cy);
+    let corners = [c, c + 1, c + v.corners.stride, c + v.corners.stride + 1];
+    let origin = (v.pos.0 - cx as f32, v.pos.1 - cy as f32);
+    let span = Span { f, col: &mut col[rows.clone()], dcol: &mut dcol[rows.clone()], inv: &f.inv_row[rows], k, origin, ray, tex, flow, fade_scale };
+    match s.lit {
+        Lit::Unknown => span.fill(|_, _, _, _| 0),
+        Lit::Remembered => {
+            let grey = corners.map(|i| (REMEMBERED * ((v.corners.occlusion[i] * dim) >> 8) as f32) as u32);
+            span.fill(|texel, wu, wv, fade| fog_q(grey_q(texel, bilerp(grey[0], grey[1], grey[2], grey[3], wu, wv)), v.fog, fade))
+        }
+        Lit::Seen(_) => {
+            let light = corners.map(|i| v.corners.floor[i].map(|l| (l * dim) >> 8));
+            let at = move |ch: usize, wu: u32, wv: u32| bilerp(light[0][ch], light[1][ch], light[2][ch], light[3][ch], wu, wv);
+            if deep {
+                span.fill(|texel, wu, wv, fade| shade_q(fog_q(shade_q(texel, [at(0, wu, wv), at(1, wu, wv), at(2, wu, wv)]), v.fog, fade), [154, 154, 192]))
+            } else {
+                span.fill(|texel, wu, wv, fade| fog_q(shade_q(texel, [at(0, wu, wv), at(1, wu, wv), at(2, wu, wv)]), v.fog, fade))
+            }
+        }
+    }
+}
+
+/// The rows of one floor or ceiling strip, and what is needed to texture them.
+struct Span<'a> {
+    f: &'a Frame,
+    col: &'a mut [u32],
+    dcol: &'a mut [f32],
+    inv: &'a [f32],
+    k: f32,
+    /// Camera position relative to the tile's corner.
+    origin: (f32, f32),
+    ray: (f32, f32),
+    tex: &'a Texture,
+    flow: (usize, usize),
+    /// Distance fade multiplier (1/256ths): ceilings fade a little sooner.
+    fade_scale: u32,
+}
+
+impl Span<'_> {
+    /// Fills the strip: `pixel(texel, wu, wv, fade)` gives each pixel's colour from its texel,
+    /// its position in the tile (`wu, wv` in 1/256ths) and its distance fade.
+    #[inline(always)]
+    fn fill(self, pixel: impl Fn(u32, u32, u32, u32) -> u32) {
+        for ((p, depth), inv) in self.col.iter_mut().zip(self.dcol.iter_mut()).zip(self.inv) {
+            let d = self.k * inv;
+            *depth = d;
+            // One conversion per axis: 1/256ths of the tile, for both the texel and the blend.
+            let wu = ((self.origin.0 + self.ray.0 * d).clamp(0.0, 0.999) * 256.0) as u32;
+            let wv = ((self.origin.1 + self.ray.1 * d).clamp(0.0, 0.999) * 256.0) as u32;
+            let texel = self.tex.at(((wu as usize * SIZE) >> 8) + self.flow.0, ((wv as usize * SIZE) >> 8) + self.flow.1);
+            let fade = (self.f.fade(d) * self.fade_scale) >> 8;
+            *p = pixel(texel, wu, wv, fade);
+        }
     }
 }
 
@@ -723,7 +756,7 @@ fn draw_wall(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, cross: &Cro
 }
 
 fn sky_columns(v: &View, w: usize) -> Vec<f32> {
-    (0..w).map(|x| v.angle + ((2.0 * x as f32 / w as f32 - 1.0) * PLANE).atan()).collect()
+    (0..w).map(|x| v.angle + ((2.0 * x as f32 / w as f32 - 1.0) * v.plane_half).atan()).collect()
 }
 
 fn sky_gradient(y: usize, horizon: usize) -> u32 {
@@ -980,11 +1013,11 @@ fn glow_disc(fb: &mut Framebuffer, zbuf: &[f32], depth: f32, cx: f32, cy: f32, r
 
 fn draw_overlay(ctx: &mut Ctx, facing: Direction) {
     ctx.set_active_console(UI_LAYER);
-    let (vx, vy, vw, vh) = VIEWPORT;
+    let (vx, vy, vw, vh) = FP_VIEWPORT;
     let bg = RGBA::from_f32(0.0, 0.0, 0.0, 0.55);
     let heading = format!(" {} ", facing.name());
     ctx.print_color(vx + (vw - heading.len() as i32) / 2, vy, RGB::from_f32(1.0, 0.85, 0.3), bg, &heading);
-    let help = " Tab map  \u{2191}\u{2193} step  \u{2190}\u{2192} turn  Q/E strafe ";
+    let help = " Tab map  M minimap  \u{2191}\u{2193} step  \u{2190}\u{2192} turn  Q/E strafe ";
     let len = help.chars().count() as i32;
     ctx.print_color(vx + (vw - len) / 2, vy + vh - 1, RGB::from_f32(0.7, 0.7, 0.7), bg, help);
 }

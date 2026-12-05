@@ -32,10 +32,11 @@ impl WaveformCollapseBuilder {
 
         let patterns = build_patterns(&build_data.map, CHUNK_SIZE, true, true);
         let constraints = patterns_to_constraints(patterns, CHUNK_SIZE);
+        let depth = build_data.map.depth;
         self.render_tile_gallery(&constraints, CHUNK_SIZE, build_data);
 
         build_data.map = Map::new(
-            build_data.map.depth,
+            depth,
             build_data.width,
             build_data.height,
             "New Map",

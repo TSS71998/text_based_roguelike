@@ -1,6 +1,6 @@
 use crate::{Map, RunState, tile_walkable};
 use specs::prelude::*;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 struct SpatialMap {
     blocked: Vec<(bool, bool)>,
@@ -16,7 +16,21 @@ impl SpatialMap {
     }
 }
 
-static SPATIAL_MAP: LazyLock<Mutex<SpatialMap>> = LazyLock::new(|| Mutex::new(SpatialMap::new()));
+#[cfg(not(test))]
+fn spatial_map() -> &'static Mutex<SpatialMap> {
+    static SPATIAL_MAP: std::sync::LazyLock<Mutex<SpatialMap>> = std::sync::LazyLock::new(|| Mutex::new(SpatialMap::new()));
+    &SPATIAL_MAP
+}
+ 
+/// Tests run on many threads at once, so each thread gets its own index: otherwise one
+/// test creating a map resizes the index under another test that is generating a level.
+#[cfg(test)]
+fn spatial_map() -> &'static Mutex<SpatialMap> {
+    thread_local! {
+        static SPATIAL_MAP: &'static Mutex<SpatialMap> = Box::leak(Box::new(Mutex::new(SpatialMap::new())));
+    }
+    SPATIAL_MAP.with(|m| *m)
+}
 
 pub struct SpatialGuard(MutexGuard<'static, SpatialMap>);
 
@@ -34,17 +48,17 @@ impl SpatialGuard {
 }
 
 pub fn lock() -> SpatialGuard {
-    SpatialGuard(SPATIAL_MAP.lock().unwrap())
+    SpatialGuard(spatial_map().lock().unwrap())
 }
 
 pub fn set_size(map_tile_count: usize) {
-    let mut lock = SPATIAL_MAP.lock().unwrap();
+    let mut lock = spatial_map().lock().unwrap();
     lock.blocked = vec![(false, false); map_tile_count];
     lock.tile_content = vec![Vec::new(); map_tile_count];
 }
 
 pub fn clear() {
-    let mut lock = SPATIAL_MAP.lock().unwrap();
+    let mut lock = spatial_map().lock().unwrap();
     lock.blocked.iter_mut().for_each(|b| {
         b.0 = false;
         b.1 = false;
@@ -55,14 +69,14 @@ pub fn clear() {
 }
 
 pub fn populate_blocked_from_map(map: &Map) {
-    let mut lock = SPATIAL_MAP.lock().unwrap();
+    let mut lock = spatial_map().lock().unwrap();
     for (i, tile) in map.tiles.iter().enumerate() {
         lock.blocked[i].0 = !tile_walkable(*tile);
     }
 }
 
 pub fn index_entity(entity: Entity, idx: usize, blocks_tile: bool) {
-    let mut lock = SPATIAL_MAP.lock().unwrap();
+    let mut lock = spatial_map().lock().unwrap();
     lock.tile_content[idx].push((entity, blocks_tile));
     if blocks_tile {
         lock.blocked[idx].1 = true;
@@ -70,7 +84,7 @@ pub fn index_entity(entity: Entity, idx: usize, blocks_tile: bool) {
 }
 
 pub fn is_blocked(idx: usize) -> bool {
-    let lock = SPATIAL_MAP.lock().unwrap();
+    let lock = spatial_map().lock().unwrap();
     lock.blocked[idx].0 || lock.blocked[idx].1
 }
 
@@ -78,14 +92,14 @@ pub fn for_each_tile_content<F>(idx: usize, mut f: F)
 where
     F: FnMut(Entity),
 {
-    let lock = SPATIAL_MAP.lock().unwrap();
+    let lock = spatial_map().lock().unwrap();
     for entity in lock.tile_content[idx].iter() {
         f(entity.0);
     }
 }
 
 pub fn move_entity(entity: Entity, moving_from: usize, moving_to: usize) {
-    let mut lock = SPATIAL_MAP.lock().unwrap();
+    let mut lock = spatial_map().lock().unwrap();
     let mut entity_blocks = false;
     lock.tile_content[moving_from].retain(|(e, blocks)| {
         if *e == entity {
@@ -119,7 +133,7 @@ pub fn for_each_tile_content_with_gamemode<F>(idx: usize, mut f: F) -> RunState
 where
     F: FnMut(Entity) -> Option<RunState>,
 {
-    let lock = SPATIAL_MAP.lock().unwrap();
+    let lock = spatial_map().lock().unwrap();
     for entity in lock.tile_content[idx].iter() {
         if let Some(rs) = f(entity.0) {
             return rs;
@@ -130,7 +144,7 @@ where
 }
 
 pub fn remove_entity(entity: Entity, idx: usize) {
-    let mut lock = SPATIAL_MAP.lock().unwrap();
+    let mut lock = spatial_map().lock().unwrap();
     lock.tile_content[idx].retain(|(e, _)| *e != entity);
     let mut from_blocked = false;
     lock.tile_content[idx].iter().for_each(|(_, blocks)| {

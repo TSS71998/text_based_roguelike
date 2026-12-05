@@ -7,6 +7,7 @@ mod themes;
 pub use themes::*;
 pub mod dungeon;
 pub use dungeon::*;
+pub mod heights;
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Map {
@@ -21,6 +22,8 @@ pub struct Map {
     pub name: String,
     pub outdoors: bool,
     pub light: Vec<crate::engine::RGB>,
+    pub area: AreaId,
+    pub cells: Vec<heights::Cell>,
 }
 
 impl Map {
@@ -51,6 +54,8 @@ impl Map {
             name: name.to_string(),
             outdoors: true,
             light: vec![crate::engine::RGB::from_f32(0.0, 0.0, 0.0); map_tile_count],
+            area: AreaId(0),
+            cells: Vec::new(),
         }
     }
 }

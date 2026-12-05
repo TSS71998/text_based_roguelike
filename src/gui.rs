@@ -39,6 +39,11 @@ pub fn draw_ui(ecs: &World, ctx: &mut Ctx) {
     let black = RGB::named(crate::engine::BLACK);
     let white = RGB::named(crate::engine::WHITE);
 
+    if render::effective_view(ecs) == ViewMode::FirstPerson {
+        draw_first_person_ui(ecs, ctx);
+        return;
+    }
+
     draw_hollow_box(ctx, 0, 0, 79, 59, box_gray, black);
     draw_hollow_box(ctx, 0, 0, 49, 45, box_gray, black);
     draw_hollow_box(ctx, 0, 45, 79, 14, box_gray, black);
@@ -179,6 +184,132 @@ pub fn draw_ui(ecs: &World, ctx: &mut Ctx) {
 
     if render::effective_view(ecs) == ViewMode::TopDown {
         draw_tooltips(ecs, ctx);
+    }
+}
+
+fn draw_first_person_ui(ecs: &World, ctx: &mut Ctx) {
+    use crate::engine::to_cp437;
+    let box_gray: RGB = RGB::from_hex("#999999").expect("Opps");
+    let black = RGB::named(crate::engine::BLACK);
+    let white = RGB::named(crate::engine::WHITE);
+    let (_, _, view_w, view_h) = render::FP_VIEWPORT;
+    let panel_y = view_h + 1;
+    const SPLIT_X: i32 = 51;
+    const STATS_X: i32 = SPLIT_X + 2;
+ 
+    draw_hollow_box(ctx, 0, 0, 79, 59, box_gray, black);
+    draw_hollow_box(ctx, 0, panel_y, 79, 59 - panel_y, box_gray, black);
+    ctx.set(0, panel_y, box_gray, black, to_cp437('├'));
+    ctx.set(79, panel_y, box_gray, black, to_cp437('┤'));
+    for y in panel_y + 1..59 {
+        ctx.set(SPLIT_X, y, box_gray, black, to_cp437('│'));
+    }
+    ctx.set(SPLIT_X, panel_y, box_gray, black, to_cp437('┬'));
+    ctx.set(SPLIT_X, 59, box_gray, black, to_cp437('┴'));
+
+    {
+        let map = ecs.fetch::<Map>();
+        let len = map.name.chars().count() as i32 + 2;
+        let x = 1 + (view_w - len) / 2;
+        ctx.set(x, 0, box_gray, black, to_cp437('┤'));
+        ctx.set(x + len, 0, box_gray, black, to_cp437('├'));
+        ctx.print_color(x + 1, 0, white, black, &map.name);
+    }
+
+    let log_w = (SPLIT_X - 3) as usize;
+    let rows = (59 - panel_y - 1) as usize;
+    let log = ecs.fetch::<GameLog>();
+    let lines: Vec<String> = log.entries.iter().rev().flat_map(|s| wrap(s, log_w)).take(rows).collect();
+    for (i, line) in lines.iter().enumerate() {
+        ctx.print(2, panel_y + 1 + i as i32, line);
+    }
+
+    let player_entity = ecs.fetch::<Entity>();
+    let pools = ecs.read_storage::<Pools>();
+    let p = pools.get(*player_entity).unwrap();
+    let bar_x = STATS_X + 12;
+    let bar_w = 78 - bar_x;
+    let mut y = panel_y + 1;
+    let xp_level_start = (p.level - 1) * 1000;
+    for (label, current, max, colour) in [
+        (format!("HP {}/{}", p.hit_points.current, p.hit_points.max), p.hit_points.current, p.hit_points.max, crate::engine::RED),
+        (format!("MP {}/{}", p.mana.current, p.mana.max), p.mana.current, p.mana.max, crate::engine::BLUE),
+        (format!("Level {}", p.level), p.xp - xp_level_start, 1000, crate::engine::GOLD),
+    ] {
+        ctx.print_color(STATS_X, y, white, black, &label);
+        ctx.draw_bar_horizontal(bar_x, y, bar_w, current, max, RGB::named(colour), black);
+        y += 1;
+    }
+ 
+    let attributes = ecs.read_storage::<Attributes>();
+    let attr = attributes.get(*player_entity).unwrap();
+    for (row, pair) in [[("Mig", &attr.might), ("Qui", &attr.quickness)], [("Fit", &attr.fitness), ("Int", &attr.intelligence)]].iter().enumerate() {
+        for (col, (name, a)) in pair.iter().enumerate() {
+            let x = STATS_X + col as i32 * 12;
+            ctx.print_color(x, y + row as i32, RGB::from_hex("#CCCCCC").expect("Opps"), black, name);
+            ctx.print_color(x + 4, y + row as i32, attribute_color(a), black, format!("{:>2} {:+}", a.base + a.modifiers, a.bonus));
+        }
+    }
+    y += 2;
+ 
+    let hunger = ecs.read_storage::<HungerClock>();
+    let (text, colour) = match hunger.get(*player_entity).map(|h| h.state) {
+        Some(HungerState::WellFed) => ("Well Fed", crate::engine::GREEN),
+        Some(HungerState::Hungry) => ("Hungry", crate::engine::ORANGE),
+        Some(HungerState::Starving) => ("Starving", crate::engine::RED),
+        _ => ("", crate::engine::WHITE),
+    };
+    ctx.print_color(STATS_X, y, RGB::named(colour), black, text);
+    y += 1;
+ 
+    // Consumables on the number keys.
+    let name = ecs.read_storage::<Name>();
+    let consumables = ecs.read_storage::<Consumable>();
+    let backpack = ecs.read_storage::<InBackpack>();
+    let name_w = (78 - STATS_X - 3) as usize;
+    let mut index = 1;
+    for (carried_by, _consumable, item_name) in (&backpack, &consumables, &name).join() {
+        if carried_by.owner == *player_entity && index < 10 && y < 59 {
+            ctx.print_color(STATS_X, y, RGB::named(crate::engine::YELLOW), black, index.to_string());
+            ctx.print_color(STATS_X + 2, y, RGB::from_f32(0.0, 1.0, 0.0), black, item_name.name.chars().take(name_w).collect::<String>());
+            y += 1;
+            index += 1;
+        }
+    }
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let mut word: Vec<char> = word.chars().collect();
+        while word.len() > width {
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            lines.push(word.drain(..width).collect());
+        }
+        let word: String = word.into_iter().collect();
+        let needed = if line.is_empty() { word.chars().count() } else {line.chars().count() + 1 + word.chars().count() };
+        if needed > width && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&word);
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn attribute_color(a: &Attribute) -> RGB {
+    match a.modifiers {
+        m if m < 0 => RGB::from_f32(1.0, 0.0, 0.0),
+        0 => RGB::named(crate::engine::WHITE),
+        _ => RGB::from_f32(0.0, 1.0, 0.0)
     }
 }
 
@@ -975,5 +1106,22 @@ pub fn main_menu(gs: &mut State, ctx: &mut Ctx) -> MainMenuResult {
     }
     MainMenuResult::NoSelection {
         selected: MainMenuSelection::NewGame,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+ 
+    #[test]
+    fn log_lines_wrap_at_spaces_to_the_column() {
+        assert_eq!(wrap("You hit the goblin for 5 hp.", 12), vec!["You hit the", "goblin for 5", "hp."]);
+        assert_eq!(wrap("short", 12), vec!["short"]);
+        assert_eq!(wrap("", 12), vec![""]);
+        // A word longer than the column is split.
+        assert_eq!(wrap("aaaaaaaaaaaaaaa bb", 6), vec!["aaaaaa", "aaaaaa", "aaa bb"]);
+        for line in wrap("The quick brown fox jumps over the lazy dog again and again", 10) {
+            assert!(line.chars().count() <= 10, "{line:?}");
+        }
     }
 }

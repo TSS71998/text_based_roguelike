@@ -1,4 +1,4 @@
-use super::first_person::Theme;
+use super::Theme;
 use crate::{tile_def, Map, TileShape, TileType};
 
 pub const SKY: f32 = f32::INFINITY;
@@ -6,7 +6,7 @@ pub const STEP: f32 = 0.125;
 pub const EYE: f32 = 0.5;
 pub const MIN_HEADROOM: f32 = 0.875;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Cell {
     pub floor: f32,
     pub ceil: f32
@@ -16,7 +16,7 @@ pub fn build(map: &Map, theme: Theme) -> Vec<Cell> {
     let seed = (map.depth as u32).wrapping_mul(0x9E37_79B9) ^ 0x51ED_270B;
     let (w, h) = (map.width, map.height);
     let opaque = |i: usize| tile_def(map.tiles[i]).opaque;
-    let block = |i: usize| opaque(i) || map.view_blocked.get(i).copied().unwrap_or(false);
+    let block = opaque;
     let water = |i: usize| matches!(map.tiles[i], TileType::ShallowWater | TileType::DeepWater);
 
     let near_water = |x: i32, y: i32| -> i32 {
@@ -155,6 +155,18 @@ fn dungeon(map: &Map, seed: u32) -> Vec<Cell> {
         .collect()
 }
 
+pub fn closed_door(map: &Map, cells: &[Cell], idx: usize) -> Cell {
+    let (x, y) = (idx as i32 % map.width, idx as i32 / map.width);
+    let wall = [(x- 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+        .into_iter()
+        .filter(|&(nx, ny)| nx >= 0 && ny >= 0 && nx < map.width && ny < map.height)
+        .map(|(nx, ny)| map.xy_idx(nx, ny))
+        .filter(|&i| tile_def(map.tiles[i]).opaque)
+        .map(|i| cells[i].floor)
+        .fold(f32::NEG_INFINITY, f32::max);
+    Cell { floor: if wall.is_finite() { wall } else { 1.5 }, ceil: SKY }
+}
+
 fn quant(v: f32) -> f32 {
     (v / STEP).round() * STEP
 }
@@ -276,11 +288,15 @@ mod tests {
         assert!(cells[i].floor > 1.0 + EYE && cells[i].ceil == SKY);
         let roofed = build(&map, Theme::Town);
         assert_eq!(roofed[i].ceil, SKY);
-        // A closed door is a block too (open, it is floor again).
+        // Doors are stored as floor: whether one is closed changes during play, so the
+        // renderer raises closed ones (see `closed_door`).
         let door = map.xy_idx(8, 8);
         map.view_blocked[door] = true;
-        assert_eq!(build(&map, Theme::Town)[door].floor, 1.5);
-        map.view_blocked[door] = false;
-        assert_eq!(build(&map, Theme::Town)[door].floor, 0.0);
+        let cells = build(&map, Theme::Town);
+        assert_eq!(cells[door].floor, 0.0);
+        let beside = map.xy_idx(9, 8);
+        map.tiles[beside] = TileType::Wall;
+        let cells = build(&map, Theme::Town);
+        assert_eq!(closed_door(&map, &cells, door).floor, 1.5, "as tall as the wall beside it");
     }
 }

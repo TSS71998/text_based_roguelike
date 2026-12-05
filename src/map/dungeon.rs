@@ -4,42 +4,86 @@ use crate::engine::Point;
 use crate::{OtherLevelPosition, map_builders};
 use serde::{Deserialize, Serialize};
 use specs::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default, Serialize, Deserialize)]
+pub struct AreaId(pub u32);
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Level {
+    pub depth: i32,
+    pub areas: Vec<AreaId>
+}
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct MasterDungeonMap {
-    maps: HashMap<i32, Map>,
+    areas: HashMap<AreaId, Map>,
+    levels: BTreeMap<i32, Level>,
+    next_area: u32
 }
 
 impl MasterDungeonMap {
     pub fn new() -> MasterDungeonMap {
-        MasterDungeonMap {
-            maps: HashMap::new(),
+        MasterDungeonMap { areas: HashMap::new(), levels: BTreeMap::new(), next_area: 1 }
+    }
+
+    pub fn allocate_area(&mut self) -> AreaId {
+        let id = AreaId(self.next_area.max(1));
+        self.next_area = id.0 + 1;
+        id
+    }
+
+    pub fn store_area(&mut self, map: &Map) -> AreaId {
+        let id = if map.area == AreaId(0) { self.allocate_area() } else { map.area };
+        let mut stored = map.clone();
+        stored.area = id;
+        self.next_area = self.next_area.max(id.0 + 1);
+        let level = self.levels.entry(map.depth).or_insert_with(|| Level { depth: map.depth, areas: Vec::new() });
+        if !level.areas.contains(&id) {
+            level.areas.push(id);
         }
+        self.areas.insert(id, stored);
+        id
+    }
+
+    pub fn area(&self, id: AreaId) -> Option<&Map> {
+        self.areas.get(&id)
+    }
+
+    pub fn level(&self, depth: i32) -> Option<&Level> {
+        self.levels.get(&depth)
+    }
+
+    pub fn entry_area(&self, depth: i32) -> Option<AreaId> {
+        self.levels.get(&depth).and_then(|l| l.areas.first().copied())
     }
 
     pub fn store_map(&mut self, map: &Map) {
-        self.maps.insert(map.depth, map.clone());
+        self.store_area(map);
     }
 
     pub fn has_map(&self, depth: i32) -> bool {
-        self.maps.contains_key(&depth)
+        self.entry_area(depth).is_some()
     }
 
     pub fn get_map(&self, depth: i32) -> Option<Map> {
-        self.maps.get(&depth).cloned()
+        self.entry_area(depth).and_then(|id| self.areas.get(&id)).cloned()
     }
 
-    pub fn maps_by_depth(&self) -> Vec<&Map> {
-        let mut maps: Vec<&Map> = self.maps.values().collect();
-        maps.sort_by_key(|m| m.depth);
+    pub fn areas_by_id(&self) -> Vec<&Map> {
+        let mut maps: Vec<&Map> = self.areas.values().collect();
+        maps.sort_by_key(|m| m.area);
         maps
     }
 
     pub fn from_maps(maps: impl IntoIterator<Item = Map>) -> MasterDungeonMap {
-        MasterDungeonMap {
-            maps: maps.into_iter().map(|m| (m.depth, m)).collect(),
+        let mut dungeon = MasterDungeonMap::new();
+        let mut maps: Vec<Map> = maps.into_iter().collect();
+        maps.sort_by_key(|m| m.area);
+        for m in &maps {
+            dungeon.store_area(m);
         }
+        dungeon
     }
 }
 
@@ -65,6 +109,11 @@ fn transition_to_new_map(ecs: &mut World, new_depth: i32) -> Vec<Map> {
             let up_idx = builder.build_data.map.xy_idx(pos.x, pos.y);
             builder.build_data.map.tiles[up_idx] = TileType::UpStairs;
         }
+    }
+    {
+        let map = &mut builder.build_data.map;
+        map.cells = super::heights::build(map, super::Theme::for_depth(new_depth));
+        map.area = ecs.write_resource::<MasterDungeonMap>().allocate_area();
     }
     let mapgen_history = builder.build_data.history.clone();
     let player_start;
@@ -141,11 +190,17 @@ fn transition_to_existing_map(ecs: &mut World, new_depth: i32, offset: i32) {
 }
 
 pub fn freeze_level_entities(ecs: &mut World) {
+    let area = {
+        let map = ecs.fetch::<Map>();
+        let id = ecs.write_resource::<MasterDungeonMap>().store_area(&map);
+        drop(map);
+        ecs.write_resource::<Map>().area = id;
+        id
+    };
     let entities = ecs.entities();
     let mut positions = ecs.write_storage::<Position>();
     let mut other_level_positions = ecs.write_storage::<OtherLevelPosition>();
     let player_entity = ecs.fetch::<Entity>();
-    let map_depth = ecs.fetch::<Map>().depth;
 
     let mut pos_to_delete: Vec<Entity> = Vec::new();
     for (entity, pos) in (&entities, &positions).join() {
@@ -156,7 +211,7 @@ pub fn freeze_level_entities(ecs: &mut World) {
                     OtherLevelPosition {
                         x: pos.x,
                         y: pos.y,
-                        depth: map_depth,
+                        area
                     },
                 )
                 .expect("Insert falied");
@@ -174,11 +229,11 @@ pub fn thaw_level_entities(ecs: &World) {
     let mut positions = ecs.write_storage::<Position>();
     let mut other_level_positions = ecs.write_storage::<OtherLevelPosition>();
     let player_entity = ecs.fetch::<Entity>();
-    let map_depth = ecs.fetch::<Map>().depth;
+    let area = ecs.fetch::<Map>().area;
 
     let mut pos_to_delete: Vec<Entity> = Vec::new();
     for (entity, pos) in (&entities, &other_level_positions).join() {
-        if entity != *player_entity && pos.depth == map_depth {
+        if entity != *player_entity && pos.area == area {
             positions
                 .insert(entity, Position { x: pos.x, y: pos.y })
                 .expect("Insert falied");

@@ -34,7 +34,7 @@ use codec::{ByteReader, ByteWriter, Corrupt};
 
 const SAVE_PATH: &str = "./savegame.sav";
 const MAGIC: &[u8; 4] = b"RLSV";
-const SAVE_VERSION: u16 = 2;
+const SAVE_VERSION: u16 = 3;
 const HEADER_LEN: usize = 11;
 const FLAG_ZLIB: u8 = 1;
 const COMPRESSION_LEVEL: u8 = 6;
@@ -131,7 +131,7 @@ fn encode_save(ecs: &World) -> Result<Vec<u8>, SaveError> {
         codec::write_map(&mut w, &map);
 
         let dungeon = ecs.fetch::<MasterDungeonMap>();
-        let stored = dungeon.maps_by_depth();
+        let stored = dungeon.areas_by_id();
         w.varint(stored.len() as u64);
         for m in stored {
             codec::write_map(&mut w, m);
@@ -522,9 +522,53 @@ mod tests {
         );
         assert_eq!(m2.light.len(), m2.tiles.len());
         assert_eq!(m2.view_blocked.len(), m2.tiles.len());
+        assert_eq!((m1.area, &m1.cells), (m2.area, &m2.cells), "area id and heights survive");
+        assert_eq!(m2.cells.len(), m2.tiles.len());
+        {
+            let (d1, d2) = (src.fetch::<MasterDungeonMap>(), dst.fetch::<MasterDungeonMap>());
+            for depth in 1..=5 {
+                assert_eq!(d1.level(depth), d2.level(depth), "level {depth}");
+            }
+        }
         assert_eq!(*src.fetch::<Point>(), *dst.fetch::<Point>());
         assert_eq!(dst.read_storage::<Player>().join().count(), 1);
         fs::remove_dir_all(&dir).ok();
+    }
+
+     #[test]
+    fn every_level_is_an_area_and_keeps_its_exploration() {
+        let _guard = serial();
+        let mut ecs = played_world();
+        let ids: Vec<map::AreaId> = {
+            let dungeon = ecs.fetch::<MasterDungeonMap>();
+            (1..=5).map(|d| dungeon.entry_area(d).expect("level stored")).collect()
+        };
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 5, "one distinct area per level: {ids:?}");
+        assert_eq!(ecs.fetch::<Map>().area, ids[4]);
+        assert!(ecs.fetch::<Map>().cells.len() == ecs.fetch::<Map>().tiles.len(), "heights generated with the level");
+ 
+        // Everything left behind waits in its own area.
+        {
+            let parked = ecs.read_storage::<OtherLevelPosition>();
+            assert!(parked.join().count() > 0);
+            assert!(parked.join().all(|p| ids[..4].contains(&p.area)));
+        }
+ 
+        // Back up to level 4: what was explored there is still explored, and its creatures
+        // come back while the level 5 ones are parked.
+        map::freeze_level_entities(&mut ecs);
+        assert!(map::level_transition(&mut ecs, 4, -1).is_none());
+        map::thaw_level_entities(&ecs);
+        let map = ecs.fetch::<Map>();
+        assert_eq!(map.area, ids[3]);
+        let revealed = map.revealed_tiles.iter().filter(|r| **r).count();
+        assert!(revealed > map.tiles.len() / 2, "only {revealed} tiles still revealed");
+        let parked = ecs.read_storage::<OtherLevelPosition>();
+        assert!(parked.join().all(|p| p.area != ids[3]));
+        assert!(parked.join().any(|p| p.area == ids[4]));
     }
 
     #[test]

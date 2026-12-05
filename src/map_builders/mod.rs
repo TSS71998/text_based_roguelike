@@ -323,3 +323,22 @@ fn random_starting_position(rng: &mut RandomNumberGenerator) -> (XStart, YStart)
 
     (x, y)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+ 
+    #[test]
+    fn every_builder_keeps_the_level_depth() {
+        // The waveform-collapse builder used to reset it to 0, so those levels were filed
+        // under the wrong depth and spawned depth-0 monsters.
+        crate::raws::load_raws();
+        for seed in 0..40 {
+            let mut rng = crate::engine::RandomNumberGenerator::seeded(seed);
+            let depth = 4 + (seed as i32 % 6);
+            let mut builder = level_builder(depth, &mut rng, 80, 50);
+            builder.build_map(&mut rng);
+            assert_eq!(builder.build_data.map.depth, depth, "seed {seed}");
+        }
+    }
+}
