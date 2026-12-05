@@ -3,6 +3,7 @@ use crate::engine::{Ctx, LayerKind};
 use specs::prelude::*;
 
 pub mod first_person;
+mod heights;
 pub mod textures;
 pub mod top_down;
 

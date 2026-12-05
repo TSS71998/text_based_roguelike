@@ -1,3 +1,4 @@
+use super::heights::{self, Cell, EYE};
 use super::textures::{self, Texture, Textures, SIZE};
 use super::{UI_LAYER, VIEW3D_LAYER, VIEWPORT};
 use crate::engine::framebuffer::{blend, pack};
@@ -9,10 +10,13 @@ use std::f32::consts::{PI, TAU};
 
 const PLANE: f32 = 0.66;
 const MAX_STEPS: usize = 64;
+const EYE_RATE: f32 = 10.0;
 const TURN_RATE: f32 = 14.0;
 const OCCLUSION: f32 = 0.6;
 const REMEMBERED: f32 = 0.28;
 const SPRITE_MIN_LIGHT: f32 = 0.3;
+const TEXT_MAX_PX: f32 = 22.0;
+const TEXT_TOP_MARGIN: f32 = 10.0;
 
 type Q3 = [u32; 3];
 
@@ -20,7 +24,8 @@ type Q3 = [u32; 3];
 pub struct Camera {
     angle: f32,
     valid: bool,
-    time: f32
+    time: f32,
+    eye: f32
 }
 
 impl Camera  {
@@ -30,7 +35,7 @@ impl Camera  {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Theme {
+pub(crate) enum Theme {
     Town,
     Forest,
     Cavern,
@@ -69,6 +74,13 @@ impl Theme {
             Theme::Forest => &t.hedge,
             Theme::Cavern => &t.stone,
             Theme::Dungeon => &t.brick
+        }
+    }
+
+    fn step(self, t: &'static Textures) -> &'static Texture {
+        match self {
+            Theme::Town | Theme::Forest => &t.dirt,
+            Theme::Cavern | Theme::Dungeon => &t.stone
         }
     }
 
@@ -212,15 +224,11 @@ impl Corners {
     }
 }
 
-fn wall_occlusion_rows(ceiling: bool) -> [u32; SIZE] {
-    let mut rows = [256; SIZE];
-    for (v, r) in rows.iter_mut().enumerate() {
-        let t = v as f32 / (SIZE - 1) as f32;
-        let near_floor = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
-        let near_ceiling = if ceiling { ((0.2 - t) / 0.2).clamp(0.0, 1.0) } else { 0.0 };
-        *r = ((1.0 - 0.38 * near_floor * near_floor - 0.25 * near_ceiling * near_ceiling) * 256.0) as u32;
-    }
-    rows
+#[inline]
+fn edge_shade(above_floor: f32, below_ceiling: f32) -> u32 {
+    let near_floor = (1.0 - above_floor / 0.28).clamp(0.0, 1.0);
+    let near_ceiling = (1.0 - below_ceiling / 0.2).clamp(0.0, 1.0);
+    ((1.0 - 0.38 * near_floor * near_floor - 0.25 * near_ceiling * near_ceiling) * 256.0) as u32
 }
 
 struct View<'a> {
@@ -228,17 +236,19 @@ struct View<'a> {
     lit: Vec<Lit>,
     shades: Vec<TileShade>,
     corners: Corners,
+    cells: Vec<Cell>,
     theme: Theme,
     fog: u32, 
     tex: &'static Textures,
     pos: (f32, f32),
+    eye: f32,
     dir: (f32, f32),
     plane: (f32, f32),
     angle: f32,
     time: f32
 }
 
-impl <'a> View<'a> {
+impl<'a> View<'a> {
     fn new(map: &'a Map, theme: Theme, pos: (f32, f32), angle: f32, time: f32) -> View<'a> {
         let lit = tile_lighting(map);
         let blocks = |idx: usize| tile_def(map.tiles[idx]).opaque || map.view_blocked.get(idx).copied().unwrap_or(false);
@@ -248,20 +258,23 @@ impl <'a> View<'a> {
             lit,
             shades: Vec::new(),
             corners,
+            cells: heights::build(map, theme),
             theme,
             fog: theme.fog(),
             tex: textures::get(),
             pos,
+            eye: 0.0,
             dir: (angle.cos(), angle.sin()),
             plane: (-angle.sin() * PLANE, angle.cos() * PLANE),
             angle,
             time,
         };
+        v.eye = v.floor_at(pos) + EYE;
         v.shades = (0..map.tiles.len())
             .map(|i| {
                 let tile = map.tiles[i];
                 TileShade {
-                    floor: v.floor_texture(tile),
+                    floor: v.floor_texture(i),
                     ceil: v.ceiling_texture(tile),
                     lit: v.lit[i],
                     water: matches!(tile, TileType::ShallowWater | TileType::DeepWater),
@@ -276,13 +289,35 @@ impl <'a> View<'a> {
         (x >= 0 && y >= 0 && x < self.map.width && y < self.map.height).then(|| self.map.xy_idx(x, y))
     }
 
-    fn blocks(&self, idx: usize) -> bool {
-        tile_def(self.map.tiles[idx]).opaque || self.map.view_blocked.get(idx).copied().unwrap_or(false)
+    fn door(&self, idx: usize) -> bool {
+        self.map.view_blocked.get(idx).copied().unwrap_or(false) && !tile_def(self.map.tiles[idx]).opaque
     }
 
-    fn floor_texture(&self, tile: TileType) -> &'static Texture {
+    fn solid(&self, idx: usize) -> bool {
+        !self.theme.has_sky() && (tile_def(self.map.tiles[idx]).opaque || self.map.view_blocked.get(idx).copied().unwrap_or(false))
+    }
+
+    fn floor_at(&self, (x, y): (f32, f32)) -> f32 {
+        self.idx(x.floor() as i32, y.floor() as i32).map_or(0.0, |i| self.cells[i].floor)
+    }
+
+    fn wall_texture(&self, idx: usize, step: bool) -> &'static Texture {
         let t = self.tex;
-        match tile {
+        if self.door(idx) {
+            &t.door
+        } else if tile_def(self.map.tiles[idx]).shape == TileShape::Column {
+            &t.stone
+        } else if step && !tile_def(self.map.tiles[idx]).opaque {
+            self.theme.step(t)
+        } else {
+            self.theme.wall(t)
+        }
+    }
+
+    fn floor_texture(&self, idx: usize) -> &'static Texture {
+        let t = self.tex;
+        match self.map.tiles[idx] {
+            _ if self.theme.has_sky() && (tile_def(self.map.tiles[idx]).opaque || self.door(idx)) => self.theme.wall(t),
             TileType::Road => &t.cobble,
             TileType::Grass => &t.grass,
             TileType::ShallowWater | TileType::DeepWater => &t.water,
@@ -342,35 +377,34 @@ pub fn render(ecs: &World, ctx: &mut Ctx) {
     let presentation = ecs.try_fetch::<Presentation>();
     let visual = presentation.as_ref().and_then(|p| p.visual_pos(player)).unwrap_or((logical.x as f32, logical.y as f32));
 
-    let (angle, time) = {
-        let mut cam = ecs.try_fetch_mut::<Camera>();
-        let target = facing.angle();
-        match cam.as_deref_mut() {
-            Some(c) => {
-                if !c.valid {
-                    c.angle = target;
-                    c.valid = true;
-                }
-                let diff = (target - c.angle + PI).rem_euclid(TAU) - PI;
-                c.angle += diff * (1.0 - (-TURN_RATE * dt).exp());
-                if (target - c.angle).abs() < 1e-3 {
-                    c.angle = target;
-                }
-                c.time += dt;
-                (c.angle, c.time)
-            }
-            None => (target, 0.0)
-        }
-    };
-
     let map = ecs.fetch::<Map>();
-    let view = View::new(&map, Theme::for_depth(map.depth), (visual.0 + 0.5, visual.1 + 0.5), angle, time);
+    let target = facing.angle();
+    let mut view = View::new(&map, Theme::for_depth(map.depth), (visual.0 + 0.5, visual.1 + 0.5), target, 0.0);
+
+    if let Some(mut c) = ecs.try_fetch_mut::<Camera>() {
+        if !c.valid {
+            c.angle = target;
+            c.eye = view.eye;
+            c.valid = true;
+        }
+        let diff = (target - c.angle + PI).rem_euclid(TAU) - PI;
+        c.angle += diff * (1.0 - (-TURN_RATE * dt).exp());
+        if (target - c.angle).abs() < 1e-3 {
+            c.angle = target;
+        }
+        c.eye += (view.eye - c.eye) * (1.0 - (-EYE_RATE * dt).exp());
+        c.time += dt;
+        view.angle = c.angle;
+        view.dir = (c.angle.cos(), c.angle.sin());
+        view.plane = (-c.angle.sin() * PLANE, c.angle.cos() * PLANE);
+        view.eye = c.eye;
+        view.time = c.time;
+    }
 
     if let Some((fb, font)) = ctx.pixels_and_font(VIEW3D_LAYER) {
-        draw_floor_and_ceiling(&view, fb);
-        let zbuf = draw_walls(&view, fb);
+        let zbuf = draw_world(&view, fb);
         let billboards = collect_billboards(&view, ecs, presentation.as_deref(), player, fb.width as f32);
-        draw_shadows(fb, &zbuf, &billboards);
+        draw_shadows(&view, fb, &zbuf, &billboards);
         draw_billboards(&view, fb, font, &zbuf, &billboards);
     }
     drop(presentation);
@@ -382,51 +416,297 @@ fn projection(fb: &Framebuffer) -> f32 {
     (fb.width as f32 / 2.0) / PLANE
 }
 
-fn draw_floor_and_ceiling(v: &View, fb: &mut Framebuffer) {
+fn draw_world(v: &View, fb: &mut Framebuffer) -> Vec<f32> {
     let (w, h) = (fb.width, fb.height);
     let horizon = h / 2;
-    let proj = projection(fb);
-    let (left, right) = ((v.dir.0 - v.plane.0, v.dir.1 - v.plane.1), (v.dir.0 + v.plane.0, v.dir.1 + v.plane.1));
-    let sky = v.theme.has_sky().then(|| sky_columns(v, w));
-    let flow = ((v.time * 6.0) as usize, (v.time * 3.0) as usize);
-    let (mw, mh) = (v.map.width, v.map.height);
-
-    for y in horizon..h {
-        let p = (y - horizon) as f32 + 0.5;
-        let dist = proj * 0.5 / p;
-        let fade = fade_at(dist, v.theme);
-        let ceil_fade = fade * 4 / 5;
-        let (step_x, step_y) = (dist * (right.0 - left.0) / w as f32, dist * (right.1 - left.1) / w as f32);
-        let (mut fx, mut fy) = (v.pos.0 + dist * left.0 + step_x * 0.5, v.pos.1 + dist * left.1 + step_y * 0.5);
-        let ceil_y = h - 1 - y;
-        let sky_row = sky_gradient(ceil_y, horizon);
-        let sky_px = |x: usize| sky.as_ref().map_or(0, |s| sky_pixel(s, sky_row, x, ceil_y));
-
-        for x in 0..w {
-            let (tx, ty) = (fx.floor() as i32, fy.floor() as i32);
-            let (floor_px, ceil_px) = if tx >= 0 && ty >= 0 && tx < mw && ty < mh {
-                let t = &v.shades[(ty * mw + tx) as usize];
-                let (fu, fv) = (fx - tx as f32, fy - ty as f32);
-                let (u, tv) = ((fu * SIZE as f32) as usize, (fv * SIZE as f32) as usize);
-                let (wu, wv) = ((fu * 256.0) as u32, (fv * 256.0) as u32);
-                let texel = if t.water { t.floor.at(u + flow.0, tv + flow.1) } else { t.floor.at(u, tv) };
-                let mut floor = v.surface(texel, t, tx, ty, wu, wv, fade);
-                if t.deep {
-                    floor = shade_q(floor, [154, 154, 192]);
-                }
-                let ceil = match t.ceil {
-                    Some(tex) => v.surface(tex.at(u, tv), t, tx, ty, wu, wv, ceil_fade),
-                    None => sky_px(x)
-                };
-                (floor, ceil)
-            } else {
-                (0, sky_px(x))
-            };
-            fb.pixels[y * w + x] = floor_px;
-            fb.pixels[ceil_y * w + x] = ceil_px;
-            fx += step_x;
-            fy += step_y;
+    let sky = v.theme.has_sky().then(|| (sky_columns(v, w), (0..horizon).map(|y| sky_gradient(y, horizon)).collect::<Vec<_>>()));
+    let mut pixels = vec![0u32; w * h];
+    let mut depths = vec![f32::MAX; w * h];
+    let frame = Frame::new(v, fb);
+    for (x, (col, dcol)) in pixels.chunks_exact_mut(h).zip(depths.chunks_exact_mut(h)).enumerate() {
+        if let Some((cols, rows)) = &sky {
+            for (y, p) in col[..horizon].iter_mut().enumerate() {
+                *p = sky_pixel(cols, rows[y], x, y);
+            }
         }
+        draw_column(v, col, dcol, &frame, x);
+    }
+    let mut depth = vec![0.0; w * h];
+    transpose(&pixels, &mut fb.pixels, w, h);
+    transpose(&depths, &mut depth, w, h);
+    depth
+}
+
+fn transpose<T: Copy>(src: &[T], dst: &mut [T], w: usize, h: usize) {
+    const B: usize = 16;
+    for x0 in (0..w).step_by(B) {
+        for y0 in (0..h).step_by(B) {
+            for x in x0..(x0 + B).min(w) {
+                for y in y0..(y0 + B).min(h) {
+                    dst[y * w + x] = src[x * h + y];
+                }
+            }
+        }
+    }
+}
+
+const FADE_RES: f32 = 16.0;
+
+struct Frame {
+    w: usize,
+    h: usize,
+    proj: f32,
+    horizon: f32,
+    inv_row: Vec<f32>,
+    fades: Vec<u32>,
+    flow: (usize, usize),
+    straight: u32,
+}
+
+impl Frame {
+    fn new(v: &View, fb: &Framebuffer) -> Frame {
+        let (w, h) = (fb.width, fb.height);
+        let horizon = (h / 2) as f32;
+        let steps = (v.theme.fade_distance() * FADE_RES) as usize + 2;
+        Frame {
+            w,
+            h,
+            proj: projection(fb),
+            horizon,
+            inv_row: (0..h).map(|y| 1.0 / (y as f32 + 0.5 - horizon)).collect(),
+            fades: (0..steps).map(|i| fade_at(i as f32 / FADE_RES, v.theme)).collect(),
+            flow: ((v.time * 6.0) as usize, (v.time * 3.0) as usize),
+            straight: ((1.0 - OCCLUSION * 0.5) * 256.0) as u32,
+        }
+    }
+
+    #[inline]
+    fn fade(&self, dist: f32) -> u32 {
+        self.fades[((dist * FADE_RES) as usize).min(self.fades.len() - 1)]
+    }
+
+    #[inline]
+    fn y_of(&self, v: &View, z: f32, d: f32) -> f32 {
+        self.horizon + self.proj * (v.eye - z) / d
+    }
+
+    #[inline]
+    fn rows(&self, a: f32, b: f32) -> std::ops::Range<usize> {
+        let clamp = |y: f32| (y - 0.5).ceil().clamp(0.0, self.h as f32) as usize;
+        clamp(a)..clamp(b).max(clamp(a))
+    }
+}
+
+struct Dda {
+    pos: (f32, f32),
+    ray: (f32, f32),
+    mx: i32,
+    my: i32,
+    sx: i32,
+    sy: i32,
+    ddx: f32,
+    ddy: f32,
+    side_x: f32,
+    side_y: f32,
+}
+
+struct Crossing {
+    /// Distance along the view direction (no fisheye).
+    dist: f32,
+    /// 0 = a vertical (east/west) boundary, 1 = a horizontal (north/south) one.
+    side: u8,
+    mx: i32,
+    my: i32,
+    /// Where along the boundary the ray crossed, 0..1, oriented so textures aren't mirrored.
+    along: f32,
+    /// The boundary's two end corners (tile-corner coordinates), and where between them.
+    edge: ((i32, i32), (i32, i32)),
+    edge_t: f32,
+}
+
+impl Dda {
+    fn new(pos: (f32, f32), ray: (f32, f32)) -> Dda {
+        let (px, py) = pos;
+        let (mx, my) = (px.floor() as i32, py.floor() as i32);
+        let (ddx, ddy) = ((1.0 / ray.0).abs(), (1.0 / ray.1).abs());
+        let (sx, side_x) = if ray.0 < 0.0 { (-1, (px - mx as f32) * ddx) } else { (1, (mx as f32 + 1.0 - px) * ddx) };
+        let (sy, side_y) = if ray.1 < 0.0 { (-1, (py - my as f32) * ddy) } else { (1, (my as f32 + 1.0 - py) * ddy) };
+        Dda { pos, ray, mx, my, sx, sy, ddx, ddy, side_x, side_y }
+    }
+
+    fn next(&mut self) -> Crossing {
+        let side = if self.side_x < self.side_y {
+            self.side_x += self.ddx;
+            self.mx += self.sx;
+            0
+        } else {
+            self.side_y += self.ddy;
+            self.my += self.sy;
+            1
+        };
+        let (mx, my) = (self.mx, self.my);
+        let dist = if side == 0 { self.side_x - self.ddx } else { self.side_y - self.ddy }.max(0.01);
+        let mut along = if side == 0 { self.pos.1 + dist * self.ray.1 } else { self.pos.0 + dist * self.ray.0 };
+        along -= along.floor();
+        let edge_t = along;
+        // The boundary is the new tile's edge facing the camera.
+        let edge = if side == 0 {
+            let fx = if self.sx > 0 { mx } else { mx + 1 };
+            ((fx, my), (fx, my + 1))
+        } else {
+            let fy = if self.sy > 0 { my } else { my + 1 };
+            ((mx, fy), (mx + 1, fy))
+        };
+        if (side == 0 && self.ray.0 < 0.0) || (side == 1 && self.ray.1 > 0.0) {
+            along = 1.0 - along;
+        }
+        Crossing { dist, side, mx, my, along, edge, edge_t }
+    }
+}
+
+/// Roof edges: where a roofed tile meets open sky, the wall above its ceiling is this tall.
+const ROOF: f32 = 0.25;
+
+
+/// Draws column `x` into `col` (its pixels, top to bottom) and `dcol` (their depths).
+fn draw_column(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, x: usize) {
+    let cam = 2.0 * (x as f32 + 0.5) / f.w as f32 - 1.0;
+    let ray = (v.dir.0 + v.plane.0 * cam, v.dir.1 + v.plane.1 * cam);
+    let mut dda = Dda::new(v.pos, ray);
+    let Some(mut cell) = v.idx(dda.mx, dda.my) else { return };
+    let (mut top, mut bottom) = (0.0f32, f.h as f32);
+    let mut near = 0.0f32;
+    let mw = v.map.width as usize;
+
+    for _ in 0..MAX_STEPS {
+        let cross = dda.next();
+        let far = cross.dist;
+        let here = v.cells[cell];
+        let (cx, cy) = ((cell % mw) as i32, (cell / mw) as i32);
+
+        // This tile's floor, from where the ray leaves it to where it entered.
+        if v.eye > here.floor {
+            let k = f.proj * (v.eye - here.floor);
+            let y_far = f.horizon + k / far;
+            let y_near = if near > 0.0 { f.horizon + k / near } else { f32::INFINITY };
+            for y in f.rows(y_far.max(top), y_near.min(bottom)) {
+                let d = k * f.inv_row[y];
+                let p = flat_pixel(v, f, cell, (cx, cy), (v.pos.0 + ray.0 * d, v.pos.1 + ray.1 * d), d, false);
+                col[y] = p;
+                dcol[y] = d;
+            }
+            bottom = bottom.min(y_far);
+        }
+        // And its ceiling.
+        if here.ceil > v.eye && here.ceil.is_finite() {
+            let k = f.proj * (here.ceil - v.eye);
+            let y_far = f.horizon - k / far;
+            let y_near = if near > 0.0 { f.horizon - k / near } else { f32::NEG_INFINITY };
+            for y in f.rows(y_near.max(top), y_far.min(bottom)) {
+                let d = -k * f.inv_row[y];
+                let p = flat_pixel(v, f, cell, (cx, cy), (v.pos.0 + ray.0 * d, v.pos.1 + ray.1 * d), d, true);
+                col[y] = p;
+                dcol[y] = d;
+            }
+            top = top.max(y_far);
+        }
+        if top >= bottom {
+            return;
+        }
+
+        // The boundary into the next tile.
+        let Some(next) = v.idx(cross.mx, cross.my) else { return };
+        if v.lit[next] == Lit::Unknown {
+            return;
+        }
+        let there = v.cells[next];
+        if v.solid(next) {
+            let span = (top, bottom);
+            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, false), span, (here.floor, here.ceil));
+            return;
+        }
+        if there.floor > here.floor {
+            // Riser of a step up (or the side of a block under the sky).
+            let y_step = f.y_of(v, there.floor, far);
+            let span = (y_step.max(top), f.y_of(v, here.floor, far).min(bottom));
+            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, true), span, (here.floor, f32::INFINITY));
+            bottom = bottom.min(y_step);
+        }
+        if there.ceil < here.ceil {
+            // Wall above a lower ceiling (a roof edge, if this tile is open to the sky).
+            let upper = if here.ceil.is_finite() { here.ceil } else { there.ceil + ROOF };
+            let y_drop = f.y_of(v, there.ceil, far);
+            let span = (f.y_of(v, upper, far).max(top), y_drop.min(bottom));
+            let corner = if here.ceil.is_finite() { here.ceil } else { f32::INFINITY };
+            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, false), span, (f32::NEG_INFINITY, corner));
+            top = top.max(y_drop);
+        }
+        if top >= bottom {
+            return;
+        }
+        cell = next;
+        near = far;
+    }
+}
+
+/// One floor or ceiling pixel of tile `cell` at world point `(wx, wy)`, distance `d`.
+#[inline]
+fn flat_pixel(v: &View, f: &Frame, cell: usize, (cx, cy): (i32, i32), (wx, wy): (f32, f32), d: f32, ceiling: bool) -> u32 {
+    let s = &v.shades[cell];
+    let (fu, fv) = ((wx - cx as f32).clamp(0.0, 0.999), (wy - cy as f32).clamp(0.0, 0.999));
+    let (u, tv) = ((fu * SIZE as f32) as usize, (fv * SIZE as f32) as usize);
+    let (wu, wv) = ((fu * 256.0) as u32, (fv * 256.0) as u32);
+    let fade = f.fade(d);
+    if ceiling {
+        s.ceil.map_or(0, |tex| v.surface(tex.at(u, tv), s, cx, cy, wu, wv, fade * 4 / 5))
+    } else {
+        let texel = if s.water { s.floor.at(u + f.flow.0, tv + f.flow.1) } else { s.floor.at(u, tv) };
+        let p = v.surface(texel, s, cx, cy, wu, wv, fade);
+        if s.deep { shade_q(p, [154, 154, 192]) } else { p }
+    }
+}
+
+/// A wall face on the boundary just crossed, belonging to tile `idx`, drawn into the rows
+/// `span` of the column. Its texture is pinned to world heights, so faces line up across
+/// tiles. `corners` = (height of a floor it meets, height of a ceiling it meets), for the
+/// darkening in those corners (infinite where there is none).
+#[allow(clippy::too_many_arguments)]
+fn draw_wall(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, cross: &Crossing, idx: usize, tex: &Texture, span: (f32, f32), corners: (f32, f32)) {
+    let rows = f.rows(span.0, span.1);
+    if rows.is_empty() {
+        return;
+    }
+    let d = cross.dist;
+    let fade = f.fade(d);
+    let side = if cross.side == 1 { 200 } else { 256 };
+    let lit = v.lit[idx];
+
+    // Light blended along the face between its two corners; inside corners darker.
+    let (c0, c1) = (v.corners.at(cross.edge.0 .0, cross.edge.0 .1), v.corners.at(cross.edge.1 .0, cross.edge.1 .1));
+    let (l0, l1) = (v.corners.light[c0], v.corners.light[c1]);
+    let wt = (cross.edge_t * 256.0) as u32;
+    let mix = |a: u32, b: u32| (a * (256 - wt) + b * wt) >> 8;
+    let occ = mix(v.corners.occlusion[c0], v.corners.occlusion[c1]);
+    let corner_dark = ((occ * 256 / f.straight).min(256) * side) >> 8;
+    let mut light = [mix(l0[0], l1[0]), mix(l0[1], l1[1]), mix(l0[2], l1[2])];
+    if let (true, Lit::Seen(l)) = (light == [0; 3], lit) {
+        light = to_q(l); // seen wall with no visible floor beside it: use its own light
+    }
+    let light = light.map(|c| (c * corner_dark) >> 8);
+
+    let u = (cross.along * SIZE as f32) as usize;
+    let dz = d / f.proj; // height change per pixel row
+    for y in rows {
+        let z = v.eye - (y as f32 + 0.5 - f.horizon) * dz;
+        let row = (((-z).rem_euclid(1.0) * SIZE as f32) as usize).min(SIZE - 1);
+        let texel = tex.at(u, row);
+        let k = edge_shade(z - corners.0, corners.1 - z);
+        col[y] = match lit {
+            Lit::Unknown => 0,
+            Lit::Remembered => fog_q(grey_q(texel, (REMEMBERED * ((k * corner_dark) >> 8) as f32) as u32), v.fog, fade),
+            Lit::Seen(_) => fog_q(shade_q(texel, light.map(|c| (c * k) >> 8)), v.fog, fade),
+        };
+        dcol[y] = d;
     }
 }
 
@@ -435,11 +715,12 @@ fn sky_columns(v: &View, w: usize) -> Vec<f32> {
 }
 
 fn sky_gradient(y: usize, horizon: usize) -> u32 {
-    let t = y as f32 / horizon as f32;
+    let t = y as f32 / horizon as f32; // 0 at the top, 1 at the horizon
     pack(SKY_TOP.lerp(SKY_HORIZON, t * t))
 }
 
 fn sky_pixel(cols: &[f32], base: u32, x: usize, y: usize) -> u32 {
+    // Stars fixed to headings: 2048 slots around the horizon.
     let slot = ((cols[x] / TAU).rem_euclid(1.0) * 2048.0) as u32;
     let h = slot.wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B);
     let h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
@@ -451,121 +732,6 @@ fn sky_pixel(cols: &[f32], base: u32, x: usize, y: usize) -> u32 {
     }
 }
 
-fn draw_walls(v: &View, fb: &mut Framebuffer) -> Vec<f32> {
-    let (w, h) = (fb.width, fb.height);
-    let proj = projection(fb);
-    let horizon = (h / 2) as f32;
-    let mut zbuf = vec![f32::MAX; w];
-    let rows = wall_occlusion_rows(!v.theme.has_sky());
-    let straight = ((1.0 - OCCLUSION * 0.5) * 256.0) as u32;
-
-    for (x, depth) in zbuf.iter_mut().enumerate() {
-        let cam = 2.0 * (x as f32 + 0.5) / w as f32 - 1.0;
-        let ray = (v.dir.0 + v.plane.0 * cam, v.dir.1 + v.plane.1 * cam);
-        let Some(hit) = cast(v, ray) else { continue };
-        *depth = hit.dist;
-
-        let line = proj / hit.dist;
-        let top = horizon - line / 2.0;
-        let (y0, y1) = (top.max(0.0) as usize, ((horizon + line / 2.0).ceil() as usize).min(h));
-        let tex = if hit.door { &v.tex.door } else if hit.column { &v.tex.stone } else { v.theme.wall(v.tex) };
-        let u = (hit.along * SIZE as f32) as usize;
-        let fade = fade_at(hit.dist, v.theme);
-        let side = if hit.side == 1 { 200 } else { 256 };
- 
-        let (c0, c1) = hit.corners;
-        let (l0, l1) = (v.corners.light[c0], v.corners.light[c1]);
-        let wt = (hit.edge_t * 256.0) as u32;
-        let mix = |a: u32, b: u32| (a * (256 - wt) + b * wt) >> 8;
-        let occ = mix(v.corners.occlusion[c0], v.corners.occlusion[c1]);
-        let corner_dark = ((occ * 256 / straight).min(256) * side) >> 8;
-        let mut light = [mix(l0[0], l1[0]), mix(l0[1], l1[1]), mix(l0[2], l1[2])];
-        if let (true, Lit::Seen(l)) = (light == [0; 3], hit.lit) {
-            light = to_q(l);
-        }
-        let light = light.map(|c| (c * corner_dark) >> 8);
-
-        let tex_step = SIZE as f32 / line;
-        let mut tv = (y0 as f32 + 0.5 - top) * tex_step;
-        for y in y0..y1 {
-            let row = (tv as usize).min(SIZE - 1);
-            let texel = tex.at(u, row);
-            let k = rows[row];
-            fb.pixels[y * w + x] = match hit.lit {
-                Lit::Unknown => 0,
-                Lit::Remembered => fog_q(grey_q(texel, (REMEMBERED * ((k * corner_dark) >> 8) as f32) as u32), v.fog, fade),
-                Lit::Seen(_) => fog_q(shade_q(texel, light.map(|c| (c * k) >> 8)), v.fog, fade),
-            };
-            tv += tex_step;
-        }
-    }
-    zbuf
-}
-
-struct Hit {
-    dist: f32,
-    side: u8,
-    along: f32,
-    corners: (usize, usize),
-    edge_t: f32,
-    door: bool,
-    column: bool,
-    lit: Lit
-}
-
-fn cast(v: &View, ray: (f32, f32)) -> Option<Hit> {
-    let (px, py) = v.pos;
-    let (mut mx, mut my) = (px.floor() as i32, py.floor() as i32);
-    let (ddx, ddy) = ((1.0 / ray.0).abs(), (1.0 / ray.1).abs());
-    let (sx, mut side_x) = if ray.0 < 0.0 { (-1, (px - mx as f32) * ddx) } else { (1, (mx as f32 + 1.0 - px) * ddx) };
-    let (sy, mut side_y) = if ray.1 < 0.0 { (-1, (py - my as f32) * ddy) } else { (1, (my as f32 + 1.0 - py) * ddy) };
-
-    for _ in 0..MAX_STEPS {
-        let side = if side_x < side_y {
-            side_x += ddx;
-            mx += sx;
-            0
-        } else {
-            side_y += ddy;
-            my += sy;
-            1
-        };
-        let idx = v.idx(mx, my)?;
-        if !v.blocks(idx) {
-            continue;
-        }
-        let dist = if side == 0 { side_x - ddx } else { side_y - ddy }.max(0.05);
-        let mut along = if side == 0 { py + dist * ray.1 } else { px + dist * ray.0 };
-        along -= along.floor();
-        let edge_t = along;
-        let corners = if side == 0 {
-            let fx = if sx > 0 { mx } else { mx + 1 };
-            (v.corners.at(fx, my), v.corners.at(fx, my + 1))
-        } else {
-            let fy = if sy > 0 { my } else { my + 1 };
-            (v.corners.at(mx, fy), v.corners.at(mx + 1, fy))
-        };
-        if (side == 0 && ray.0 < 0.0) || (side == 1 && ray.1 > 0.0) {
-            along = 1.0 - along;
-        }
-
-        let shape = tile_def(v.map.tiles[idx]).shape;
-        return Some(Hit {
-            dist,
-            side,
-            along,
-            corners,
-            edge_t,
-            door: !tile_def(v.map.tiles[idx]).opaque,
-            column: shape == TileShape::Column,
-            lit: v.lit[idx]
-        });
-    }
-    None
-}
-
-/// Where a world point appears: (distance ahead, screen x of its centre), or `None` if it is
-/// behind (or almost on top of) the camera. Inverts the camera matrix `[plane dir]`.
 fn project(v: &View, point: (f32, f32), width: f32) -> Option<(f32, f32)> {
     let (rx, ry) = (point.0 - v.pos.0, point.1 - v.pos.1);
     let inv_det = 1.0 / (v.plane.0 * v.dir.1 - v.dir.0 * v.plane.1);
@@ -585,6 +751,7 @@ struct Billboard {
     depth: f32,
     screen_x: f32,
     world: (f32, f32),
+    floor: f32,
     kind: BillboardKind
 }
 
@@ -620,7 +787,7 @@ fn collect_billboards(v: &View, ecs: &World, presentation: Option<&Presentation>
                 bob: (v.time * 2.6 + e.id() as f32 * 1.7).sin()
             }
         };
-        out.push(Billboard { depth, screen_x, world, kind });
+        out.push(Billboard { depth, screen_x, world, floor: v.floor_at(world), kind });
     }
 
     if let Some(p) = presentation {
@@ -635,14 +802,14 @@ fn collect_billboards(v: &View, ecs: &World, presentation: Option<&Presentation>
                 EffectKind::Ghost { glyph, fg, .. } => BillboardKind::Ghost { glyph: *glyph, fg: *fg, progress },
                 EffectKind::Text { text, color } => BillboardKind::Text { text: text.clone(), color: *color, progress },
             };
-            out.push(Billboard { depth, screen_x, world, kind });
+            out.push(Billboard { depth, screen_x, world, floor: v.floor_at(world), kind });
         }
     }
     out.sort_by(|a, b| b.depth.total_cmp(&a.depth));
     out
 }
 
-fn draw_shadows(fb: &mut Framebuffer, zbuf: &[f32], billboards: &[Billboard]) {
+fn draw_shadows(v: &View, fb: &mut Framebuffer, zbuf: &[f32], billboards: &[Billboard]) {
     let (w, h) = (fb.width as i32, fb.height as i32);
     let proj = projection(fb);
     let horizon = h as f32 / 2.0;
@@ -650,12 +817,13 @@ fn draw_shadows(fb: &mut Framebuffer, zbuf: &[f32], billboards: &[Billboard]) {
         let BillboardKind::Sprite { item, .. } = b.kind else { continue };
         let radius = if item { 0.18 } else { 0.3 };
         let d = b.depth;
-        if d - radius < 0.25 {
+        let k = proj * (v.eye - b.floor);
+        if d - radius < 0.25 || k <= 1.0 {
             continue;
         }
         
-        let (y_far, y_near) = (horizon + proj * 0.5 / (d + radius), horizon + proj * 0.5 / (d - radius));
-        let y_mid = horizon + proj * 0.5 / d;
+        let (y_far, y_near) = (horizon + k / (d + radius), horizon + k / (d - radius));
+        let y_mid = horizon + k / d;
         let half_w = proj * radius / d;
         let (x0, x1) = ((b.screen_x - half_w).max(0.0) as i32, ((b.screen_x + half_w).ceil() as i32).min(w));
         let (y0, y1) = (y_far.max(0.0) as i32, (y_near.ceil() as i32).min(h));
@@ -663,15 +831,15 @@ fn draw_shadows(fb: &mut Framebuffer, zbuf: &[f32], billboards: &[Billboard]) {
             let fy = y as f32 + 0.5;
             let t = if fy < y_mid { (y_mid - fy) / (y_mid - y_far) } else { (fy - y_mid) / (y_near - y_mid) };
             for x in x0..x1 {
-                if d >= zbuf[x as usize] {
-                    continue;
-                }
+                let i = (y * w + x) as usize;
+                if (zbuf[i] - d).abs() > radius + 0.15 {
+                     continue;
+                 }
                 let dx = (x as f32 + 0.5 - b.screen_x) / half_w;
                 let e = 1.0 - (dx * dx + t * t);
                 if e > 0.0 {
                     let keep = 256 - (e.min(1.0) * 0.55 * 256.0) as u32;
-                    let p = &mut fb.pixels[(y * w + x) as usize];
-                    *p = shade_q(*p, [keep; 3]);
+                    fb.pixels[i] = shade_q(fb.pixels[i], [keep; 3]);
                 }
             }
         }
@@ -682,7 +850,7 @@ fn draw_billboards(v: &View, fb: &mut Framebuffer, font: &Font, zbuf: &[f32], bi
     let proj = projection(fb);
     let horizon = fb.height as f32 / 2.0;
     let (mw, mh) = (v.map.width, v.map.height);
-    let at_height = |d: f32, height: f32| horizon + proj * (0.5 - height) / d;
+    let at_height = |b: &Billboard, height: f32| horizon + proj * (v.eye - b.floor - height) / b.depth;
 
     for b in billboards {
         let d = b.depth;
@@ -693,7 +861,7 @@ fn draw_billboards(v: &View, fb: &mut Framebuffer, font: &Font, zbuf: &[f32], bi
                 let size = proj * if *item { 0.38 } else { 0.72 } / d;
                 let lift = if *item { 0.0 } else { (bob * 0.5 + 0.5) * 0.025 };
                 // Glyphs leave their bottom pixel row empty: sink by one row so feet touch the floor.
-                let bottom = at_height(d, lift) + size / font.glyph_h as f32;
+                let bottom = at_height(b, lift) + size / font.glyph_h as f32;
                 let base = shade_q(pack(*color), light);
                 let base = pack(crate::engine::framebuffer::unpack(base).lerp(RGB::from_f32(1.0, 1.0, 1.0), *flash));
                 glyph_billboard(fb, font, zbuf, d, b.screen_x, bottom - size, size, size, *glyph, |gy| {
@@ -704,33 +872,46 @@ fn draw_billboards(v: &View, fb: &mut Framebuffer, font: &Font, zbuf: &[f32], bi
             }
             BillboardKind::Particle { glyph, fg, glow, alpha } => {
                 let size = proj * 0.32 / d;
-                let centre = at_height(d, 0.45);
+                let centre = at_height(b, 0.45);
                 let a = (*alpha * 256.0) as u32;
                 glow_disc(fb, zbuf, d, b.screen_x, centre, size * 0.9, pack(*glow), a * 3 / 4);
                 glyph_billboard(fb, font, zbuf, d, b.screen_x, centre - size / 2.0, size, size, *glyph, |_| (pack(*fg), a));
             }
             BillboardKind::Ghost { glyph, fg, progress } => {
                 let size = proj * 0.72 / d;
-                let bottom = at_height(d, progress * 0.35);
+                let bottom = at_height(b, progress * 0.35);
                 let a = ((1.0 - progress) * 200.0) as u32;
                 let c = fog_q(shade_q(pack(*fg), light), v.fog, fade);
                 glyph_billboard(fb, font, zbuf, d, b.screen_x, bottom - size, size, size, *glyph, |_| (c, a));
             }
             BillboardKind::Text { text, color, progress } => {
-                let size = proj * 0.24 / d;
-                let n = text.chars().count() as f32;
-                let bottom = at_height(d, 0.85 + progress * 0.45);
+                let n = text.chars().count();
+                let (size, centre_x, top) = text_layout(d, b.screen_x, *progress, n, proj, horizon, fb.width as f32);
                 let a = ((1.0 - progress * progress) * 256.0) as u32;
                 let c = pack(*color);
                 for (i, ch) in text.chars().enumerate() {
-                    let cx = b.screen_x + (i as f32 - (n - 1.0) / 2.0) * size * 0.8;
-                    glyph_billboard(fb, font, zbuf, d, cx, bottom - size, size, size, crate::engine::to_cp437(ch), |_| (c, a));
+                    let cx = centre_x + (i as f32 - (n as f32 - 1.0) / 2.0) * size * 0.8;
+                    // Text is a label, not part of the scene: drawn over walls (depth 0).
+                    glyph_billboard(fb, font, zbuf, 0.0, cx, top, size, size, crate::engine::to_cp437(ch), |_| (c, a));
                 }
             }
         }
     }
 }
 
+fn text_layout(d: f32, screen_x: f32, progress: f32, chars: usize, proj: f32, horizon: f32, width: f32) -> (f32, f32, f32) {
+    let size = (proj * 0.24 / d).min(TEXT_MAX_PX);
+    let rise = (proj * 0.45 / d).min(size * 1.5);
+    // Bottom edge at the start: head height (0.85 tiles up), pushed down if the full rise
+    // would end above the margin.
+    let start = (horizon + proj * (0.5 - 0.85) / d).max(TEXT_TOP_MARGIN + size + rise);
+    let top = start - rise * progress - size;
+    let half = chars as f32 * size * 0.8 / 2.0;
+    let centre_x = if 2.0 * half >= width { width / 2.0 } else { screen_x.clamp(half, width - half) };
+    (size, centre_x, top)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn glyph_billboard(fb: &mut Framebuffer, font: &Font, zbuf: &[f32], depth: f32, centre_x: f32, top: f32, w: f32, h: f32, glyph: u16, style: impl Fn(usize) -> (u32, u32)) {
     let (fw, fh) = (fb.width as i32, fb.height as i32);
     let left = centre_x - w / 2.0;
@@ -822,23 +1003,108 @@ mod tests {
         View::new(map, Theme::Dungeon, pos, facing.angle(), 0.0)
     }
 
+    /// Walks a ray to the first solid tile: (the crossing into it, its index).
+    fn first_wall(v: &View, ray: (f32, f32)) -> (Crossing, usize) {
+        let mut dda = Dda::new(v.pos, ray);
+        loop {
+            let c = dda.next();
+            let idx = v.idx(c.mx, c.my).unwrap();
+            if v.solid(idx) {
+                return (c, idx);
+            }
+        }
+    }
+
     #[test]
     fn rays_hit_walls_doors_at_the_right_distance() {
         let map = test_map();
         // From the centre of (5, 5) looking north: door at (5, 2), its face 2.5 tiles away.
         let v = view(&map, (5.5, 5.5), Direction::North);
-        let hit = cast(&v, v.dir).unwrap();
+        let (hit, idx) = first_wall(&v, v.dir);
         assert!((hit.dist - 2.5).abs() < 1e-4, "{}", hit.dist);
-        assert!(hit.door && hit.side == 1);
-        assert_eq!(hit.corners, (v.corners.at(5, 3), v.corners.at(6, 3)));
+        assert!(v.door(idx) && hit.side == 1);
+        assert_eq!(hit.edge, ((5, 3), (6, 3)));
         // Looking south: pillar at (5, 7), face 1.5 away.
         let v = view(&map, (5.5, 5.5), Direction::South);
-        assert!((cast(&v, v.dir).unwrap().dist - 1.5).abs() < 1e-4);
+        assert!((first_wall(&v, v.dir).0.dist - 1.5).abs() < 1e-4);
         // Looking east: outer wall at x = 9, face 3.5 away, not a door.
         let v = view(&map, (5.5, 5.5), Direction::East);
-        let hit = cast(&v, v.dir).unwrap();
-        assert!((hit.dist - 3.5).abs() < 1e-4 && !hit.door && hit.side == 0);
-        assert_eq!(hit.corners, (v.corners.at(9, 5), v.corners.at(9, 6)));
+        let (hit, idx) = first_wall(&v, v.dir);
+        assert!((hit.dist - 3.5).abs() < 1e-4 && !v.door(idx) && hit.side == 0);
+        assert_eq!(hit.edge, ((9, 5), (9, 6)));
+    }
+
+    /// The test room with every tile at floor 0, ceiling 1.
+    fn flat(map: &Map, pos: (f32, f32), facing: Direction) -> View<'_> {
+        let mut v = view(map, pos, facing);
+        v.cells.iter_mut().for_each(|c| *c = Cell { floor: 0.0, ceil: 1.0 });
+        v.eye = EYE;
+        v
+    }
+
+    #[test]
+    fn a_step_up_draws_its_riser_and_raises_the_floor_beyond() {
+        let map = test_map();
+        let mut v = flat(&map, (5.5, 5.5), Direction::North);
+        let (step, beyond) = (map.xy_idx(5, 4), map.xy_idx(5, 3));
+        v.cells[step].floor = 0.25;
+        v.cells[beyond].floor = 0.25;
+        let mut fb = Framebuffer::new(384, 352);
+        let depth = draw_world(&v, &mut fb);
+        let f = Frame::new(&v, &fb);
+        // The riser is 0.5 ahead (the boundary between rows 5 and 4), from height 0 to 0.25.
+        let (y_top, y_bottom) = (f.y_of(&v, 0.25, 0.5), f.y_of(&v, 0.0, 0.5));
+        let mid = ((y_top + y_bottom.min(352.0)) / 2.0) as usize;
+        assert!((depth[mid * 384 + 192] - 0.5).abs() < 1e-3, "{}", depth[mid * 384 + 192]);
+        // Just above the riser's top: the raised floor, starting right behind it.
+        let above = (y_top - 2.0) as usize;
+        assert!(depth[above * 384 + 192] > 0.5 && depth[above * 384 + 192] < 0.6, "{}", depth[above * 384 + 192]);
+        // Without the step, the riser's rows would show flat floor further away.
+        let flat_v = flat(&map, (5.5, 5.5), Direction::North);
+        let flat_depth = draw_world(&flat_v, &mut fb);
+        assert!(flat_depth[mid * 384 + 192] > 0.55);
+    }
+
+    #[test]
+    fn a_lower_ceiling_draws_the_wall_above_it() {
+        let map = test_map();
+        let mut v = flat(&map, (5.5, 5.5), Direction::North);
+        for y in 1..5 {
+            v.cells[map.xy_idx(5, y)].ceil = 0.75;
+        }
+        let mut fb = Framebuffer::new(384, 352);
+        let depth = draw_world(&v, &mut fb);
+        let f = Frame::new(&v, &fb);
+        // Between ceiling heights 1 and 0.75 at the boundary 0.5 ahead: a wall at depth 0.5.
+        let mid = ((f.y_of(&v, 1.0, 0.5) + f.y_of(&v, 0.75, 0.5)) / 2.0) as usize;
+        assert!((depth[mid * 384 + 192] - 0.5).abs() < 1e-3);
+        assert_ne!(fb.pixels[mid * 384 + 192], 0);
+    }
+
+    #[test]
+    fn blocks_under_the_sky_show_sky_above_them() {
+        // Forest: an open field with one tree (a block) north of the camera.
+        let mut map = Map::new(2, 12, 12, "field");
+        for i in 0..map.tiles.len() {
+            map.tiles[i] = TileType::Grass;
+            map.revealed_tiles[i] = true;
+            map.visible_tiles[i] = true;
+        }
+        let tree = map.xy_idx(6, 1);
+        map.tiles[tree] = TileType::Wall;
+        let mut v = View::new(&map, Theme::Forest, (6.5, 9.5), Direction::North.angle(), 0.0);
+        v.cells.iter_mut().for_each(|c| c.floor = 0.0);
+        v.cells[tree].floor = 1.75;
+        v.eye = EYE;
+        let mut fb = Framebuffer::new(384, 352);
+        let depth = draw_world(&v, &mut fb);
+        let f = Frame::new(&v, &fb);
+        // The tree's face is 7.5 ahead and stands from 0 to 1.75: above that, sky.
+        let face = f.y_of(&v, 1.0, 7.5) as usize;
+        assert!((depth[face * 384 + 192] - 7.5).abs() < 1e-3);
+        let sky = (f.y_of(&v, 1.75, 7.5) - 3.0) as usize;
+        assert_eq!(depth[sky * 384 + 192], f32::MAX);
+        assert_ne!(fb.pixels[sky * 384 + 192], 0);
     }
 
     #[test]
@@ -904,17 +1170,40 @@ mod tests {
     }
 
     #[test]
+    fn floating_text_stays_on_screen() {
+        let (w, h) = (384.0, 352.0);
+        let (proj, horizon) = ((w / 2.0) / PLANE, h / 2.0);
+        // Adjacent target (the usual melee case), far target, and one at the edge of view.
+        for (d, x) in [(1.0, 192.0), (0.6, 192.0), (6.0, 192.0), (1.0, 5.0), (1.0, 380.0)] {
+            for step in 0..=10 {
+                let progress = step as f32 / 10.0;
+                let head = horizon + proj * (EYE - 0.85) / d;
+                let (size, cx, top) = text_layout(d, x, progress, 4, proj, head, w);
+                let half = 4.0 * size * 0.8 / 2.0;
+                assert!(size <= TEXT_MAX_PX);
+                assert!(top >= TEXT_TOP_MARGIN - 1e-3, "d {d} p {progress}: top {top}");
+                assert!(top + size <= h && cx - half >= 0.0 && cx + half <= w, "d {d} x {x}: {cx}");
+            }
+        }
+        // Text still rises: the end is higher than the start.
+        let head = horizon + proj * (EYE - 0.85);
+        let (_, _, start) = text_layout(1.0, 192.0, 0.0, 4, proj, head, w);
+        let (_, _, end) = text_layout(1.0, 192.0, 1.0, 4, proj, head, w);
+        assert!(end < start);
+    }
+
+    #[test]
     fn renders_a_frame_with_walls_floor_and_ceiling() {
         let map = test_map();
         let v = view(&map, (5.5, 5.5), Direction::North);
         let mut fb = Framebuffer::new(384, 352);
-        draw_floor_and_ceiling(&v, &mut fb);
-        let zbuf = draw_walls(&v, &mut fb);
-        assert!(zbuf.iter().all(|&d| d < 10.0), "every column hits a wall in a closed room");
+        let zbuf = draw_world(&v, &mut fb);
+        assert!(zbuf.iter().all(|&d| d < 10.0), "every pixel is floor, ceiling or wall in a closed room");
         let lit = fb.pixels.iter().filter(|&&p| p != 0).count();
         assert!(lit > fb.pixels.len() * 9 / 10, "only {lit} lit pixels");
-        // The centre column hits the door 2.5 tiles away.
-        assert!((zbuf[192] - 2.5).abs() < 0.05, "{}", zbuf[192]);
+        // At eye level the centre column hits the door 2.5 tiles away.
+        let d = zbuf[176 * 384 + 192];
+        assert!((d - 2.5).abs() < 0.05, "{d}");
     }
 
      #[test]
@@ -922,19 +1211,20 @@ mod tests {
         let map = test_map();
         let v = view(&map, (5.5, 5.5), Direction::North);
         let mut fb = Framebuffer::new(384, 352);
-        draw_floor_and_ceiling(&v, &mut fb);
-        let zbuf = draw_walls(&v, &mut fb);
+        let zbuf = draw_world(&v, &mut fb);
         let before = fb.clone();
         let (depth, screen_x) = project(&v, (5.5, 3.5), 384.0).unwrap();
+        let floor = v.floor_at((5.5, 3.5));
         let sprite = Billboard {
             depth,
             screen_x,
             world: (5.5, 3.5),
+            floor,
             kind: BillboardKind::Sprite { glyph: 64, color: RGB::from_f32(1.0, 1.0, 0.0), item: false, flash: 0.0, bob: 0.0 },
         };
-        draw_shadows(&mut fb, &zbuf, std::slice::from_ref(&sprite));
+        draw_shadows(&v, &mut fb, &zbuf, std::slice::from_ref(&sprite));
         // At the sprite's feet (2 tiles ahead, centre column) the floor got darker.
-        let y = (176.0 + projection(&fb) * 0.5 / depth) as i32;
+        let y = (176.0 + projection(&fb) * (v.eye - floor) / depth) as i32;
         let lum = |p: u32| (p >> 16 & 0xFF) + (p >> 8 & 0xFF) + (p & 0xFF);
         assert!(lum(fb.get(192, y)) < lum(before.get(192, y)));
         // Far from it, nothing changed.
@@ -975,8 +1265,7 @@ mod tests {
         }
         let v = View::new(&map, Theme::Cavern, (8.0, 9.5), Direction::North.angle(), 0.0);
         let mut fb = Framebuffer::new(384, 352);
-        draw_floor_and_ceiling(&v, &mut fb);
-        let zbuf = draw_walls(&v, &mut fb);
+        let zbuf = draw_world(&v, &mut fb);
         let font = crate::engine::font::Font::from_png(include_bytes!("../../resources/terminal8x8.png"), 8, 8).unwrap();
         let glyph = crate::engine::to_cp437;
         let mut billboards: Vec<Billboard> = [
@@ -987,10 +1276,10 @@ mod tests {
             ((7.5, 6.5), BillboardKind::Text { text: "-7".to_string(), color: RGB::from_f32(1.0, 0.2, 0.2), progress: 0.3 }),
         ]
         .into_iter()
-        .filter_map(|(world, kind)| project(&v, world, 384.0).map(|(depth, screen_x)| Billboard { depth, screen_x, world, kind }))
+        .filter_map(|(world, kind)| project(&v, world, 384.0).map(|(depth, screen_x)| Billboard { depth, screen_x, world, floor: v.floor_at(world), kind }))
         .collect();
         billboards.sort_by(|a, b| b.depth.total_cmp(&a.depth));
-        draw_shadows(&mut fb, &zbuf, &billboards);
+        draw_shadows(&v, &mut fb, &zbuf, &billboards);
         draw_billboards(&v, &mut fb, &font, &zbuf, &billboards);
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/fp_snapshot.png");
         std::fs::write(path, fb.to_png()).unwrap();
@@ -1017,11 +1306,10 @@ mod tests {
         }
         let mut fb = Framebuffer::new(384, 352);
         for (name, facing) in [("along the room", Direction::East), ("diagonal", Direction::SouthEast)] {
-            let v = view(&map, (10.5, 25.5), facing);
             let start = std::time::Instant::now();
             for _ in 0..200 {
-                draw_floor_and_ceiling(&v, &mut fb);
-                draw_walls(&v, &mut fb);
+                let v = view(&map, (10.5, 25.5), facing);
+                draw_world(&v, &mut fb);
             }
             println!("first-person frame ({name}): {:.2} ms", start.elapsed().as_secs_f64() * 1000.0 / 200.0);
         }
@@ -1034,8 +1322,7 @@ mod tests {
         map.visible_tiles.iter_mut().for_each(|r| *r = false);
         let v = view(&map, (5.5, 5.5), Direction::North);
         let mut fb = Framebuffer::new(64, 64);
-        draw_floor_and_ceiling(&v, &mut fb);
-        draw_walls(&v, &mut fb);
+        draw_world(&v, &mut fb);
         assert!(fb.pixels.iter().all(|&p| p == 0));
     }
 }
