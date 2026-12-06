@@ -31,6 +31,7 @@ impl<'a> System<'a> for MeleeCombatSystem {
         ReadStorage<'a, NaturalAttackDefense>,
         ReadExpect<'a, Entity>,
         WriteExpect<'a, Events>,
+        Option<Read<'a, crate::Map>>
     );
 
     fn run(&mut self, data: Self::SystemData) {
@@ -53,6 +54,7 @@ impl<'a> System<'a> for MeleeCombatSystem {
             natural,
             player_entity,
             mut events,
+            map
         ) = data;
 
         for (entity, wants_melee, name, attacker_attributes, attacker_skills, attacker_pools) in (
@@ -113,11 +115,21 @@ impl<'a> System<'a> for MeleeCombatSystem {
                         status_hit_bonus += 1;
                     }
                 }
+                
+                let height_hit_bonus = match (map.as_deref(), positions.get(entity), positions.get(wants_melee.target)) {
+                    (Some(map), Some(a), Some(t)) => crate::map::heights::high_ground_bonus(
+                        map.floor_height(map.xy_idx(a.x, a.y)),
+                        map.floor_height(map.xy_idx(t.x, t.y)),
+                    ),
+                    _ => 0,
+                };
+
                 let modified_hit_roll = natural_roll
                     + attribute_hit_bonus
                     + skill_hit_bonus
                     + weapon_hit_bonus
-                    + status_hit_bonus;
+                    + status_hit_bonus
+                    + height_hit_bonus;
 
                 let mut armor_item_bonus_f = 0.0;
                 for (wielded, armor) in (&equipped_items, &wearables).join() {

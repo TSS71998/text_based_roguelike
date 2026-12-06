@@ -34,7 +34,7 @@ use codec::{ByteReader, ByteWriter, Corrupt};
 
 const SAVE_PATH: &str = "./savegame.sav";
 const MAGIC: &[u8; 4] = b"RLSV";
-const SAVE_VERSION: u16 = 3;
+const SAVE_VERSION: u16 = 4;
 const HEADER_LEN: usize = 11;
 const FLAG_ZLIB: u8 = 1;
 const COMPRESSION_LEVEL: u8 = 6;
@@ -524,6 +524,8 @@ mod tests {
         assert_eq!(m2.view_blocked.len(), m2.tiles.len());
         assert_eq!((m1.area, &m1.cells), (m2.area, &m2.cells), "area id and heights survive");
         assert_eq!(m2.cells.len(), m2.tiles.len());
+        assert_eq!((&m1.surfaces, &m1.ambient, m1.atmosphere), (&m2.surfaces, &m2.ambient, m2.atmosphere), "textures and light survive");
+        assert_eq!(m2.surfaces.len(), m2.tiles.len());
         {
             let (d1, d2) = (src.fetch::<MasterDungeonMap>(), dst.fetch::<MasterDungeonMap>());
             for depth in 1..=5 {

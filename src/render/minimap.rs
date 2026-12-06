@@ -73,7 +73,7 @@ pub fn draw(ecs: &World, fb: &mut Framebuffer, facing: Direction) {
 }
 
 fn tile_color(opaque: bool, fg: RGB, bg: RGB) -> u32 {
-    let base = if bg.r + bg.g + bg.b > 0.5 { bg } else { fg };
+    let base = if bg.r + bg.g + bg.b > 0.05 { bg } else { fg };
     let k = if opaque { 0.85 } else { 0.4 };
     pack(RGB::from_f32((base.r * k).min(1.0), (base.g * k).min(1.0), (base.b * k).min(1.0)))
 }

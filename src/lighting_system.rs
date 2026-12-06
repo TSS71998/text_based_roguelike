@@ -3,16 +3,11 @@ use crate::engine::{Point, RGB};
 use specs::prelude::*;
 use std::collections::HashMap;
 
-const AMBIENT: (f32, f32, f32) = (0.04, 0.04, 0.06);
 const ANIMATION_HZ: f32 = 12.0;
 const FLICKER_GAIN: f32 = 0.20;
 const FLICKER_RADIUS: f32 = 0.08;
 const SOFT_EDGE: f32 = 1.0;
 const DEFAULT_VIEW_RANGE: i32 = 8;
-
-fn ambient_for(_map: &Map) -> RGB {
-    RGB::from_f32(AMBIENT.0, AMBIENT.1, AMBIENT.2)
-}
 
 struct CachedLight {
     x: i32,
@@ -100,16 +95,14 @@ impl LightingState {
 
     fn paint(&self, map: &mut Map) {
         let tile_count = map.tiles.len();
-        let ambient = ambient_for(map);
-        if map.light.len() != tile_count {
-            map.light.resize(tile_count, ambient);
-        }
+        let ambient: Vec<RGB> = (0..tile_count).map(|i| map.ambient_light(i)).collect();
         let Map {
             light,
             visible_tiles,
             ..
         } = map;
-        light.fill(ambient);
+        light.clear();
+        light.extend_from_slice(&ambient);
 
         for l in &self.active {
             let Some(cached) = self.cache.get(&l.entity) else {

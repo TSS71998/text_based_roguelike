@@ -5,6 +5,9 @@ pub const SKY: f32 = f32::INFINITY;
 pub const STEP: f32 = 0.125;
 pub const EYE: f32 = 0.5;
 pub const MIN_HEADROOM: f32 = 0.875;
+pub const MAX_CLIMB: f32 = 0.5;
+pub const SAFE_DROP: f32 = 0.5;
+const PIT_DEPTH: f32 = 6.0 * STEP;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Cell {
@@ -12,7 +15,42 @@ pub struct Cell {
     pub ceil: f32
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Walk,
+    TooHigh,
+    Fall(i32)
+}
+
+pub fn step(from: f32, to: f32) -> Step {
+    if to - from > MAX_CLIMB + 1e-3 {
+        Step::TooHigh
+    } else if from - to > SAFE_DROP + 1e-3 {
+        Step::Fall(1 + ((from - to - SAFE_DROP) / (2.0 * STEP) + 1e-3) as i32)
+    } else {
+        Step::Walk
+    }
+}
+
+pub fn high_ground_bonus(attacker: f32, target: f32) -> i32 {
+    let d = attacker - target;
+    if d >= 2.0 * STEP - 1e-3 {
+        1
+    } else if d <= 2.0 * STEP + 1e-3 {
+        -1
+    } else {
+        0
+    }
+}
+
 pub fn build(map: &Map, theme: Theme) -> Vec<Cell> {
+    let mut pit = vec![false; map.tiles.len()];
+    let mut cells = shape(map, theme, &mut pit);
+    make_climbable(map, &mut cells, &pit);
+    cells
+}
+
+fn shape(map: &Map, theme: Theme, pit: &mut [bool]) -> Vec<Cell> {
     let seed = (map.depth as u32).wrapping_mul(0x9E37_79B9) ^ 0x51ED_270B;
     let (w, h) = (map.width, map.height);
     let opaque = |i: usize| tile_def(map.tiles[i]).opaque;
@@ -81,11 +119,11 @@ pub fn build(map: &Map, theme: Theme) -> Vec<Cell> {
             })
             .collect(),
 
-        Theme::Dungeon => dungeon(map, seed),
+        Theme::Dungeon => dungeon(map, seed, pit),
     }
 }
 
-fn dungeon(map: &Map, seed: u32) -> Vec<Cell> {
+pub fn rooms(map: &Map) -> Vec<Option<usize>> {
     let (w, h) = (map.width, map.height);
     let n = map.tiles.len();
     let open = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && !tile_def(map.tiles[map.xy_idx(x, y)]).opaque;
@@ -101,7 +139,6 @@ fn dungeon(map: &Map, seed: u32) -> Vec<Cell> {
             }
         }
     }
-    let middle: Vec<bool> = (0..n).map(|i| block_open(i as i32 % w, i as i32 / w, 2)).collect();
 
     let mut label = vec![usize::MAX; n];
     let mut stack = Vec::new();
@@ -124,21 +161,35 @@ fn dungeon(map: &Map, seed: u32) -> Vec<Cell> {
             }
         }
     }
+    (0..n).map(|i| room[i].then_some(label[i])).collect()
+}
+
+fn dungeon(map: &Map, seed: u32, pit: &mut [bool]) -> Vec<Cell> {
+    let (w, h) = (map.width, map.height);
+    let n = map.tiles.len();
+    let open = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && !tile_def(map.tiles[map.xy_idx(x, y)]).opaque;
+    let block_open = |x0: i32, y0: i32, r: i32| (y0 - r..=y0 + r).all(|y| (x0 - r..=x0 + r).all(|x| open(x, y)));
+    let labels = rooms(map);
+    let middle: Vec<bool> = (0..n).map(|i| block_open(i as i32 % w, i as i32 / w, 2)).collect();
+    let mut stack = Vec::new();
 
     const OFFSETS: [f32; 7] = [0.0, 0.0, STEP, 2.0 * STEP, 3.0 * STEP, -STEP, -2.0 * STEP];
-    (0..n)
+    let mut cells: Vec<Cell> = (0..n)
         .map(|i| {
             let tile = map.tiles[i];
             if tile_def(tile).opaque {
                 return Cell { floor: 0.0, ceil: 0.0 };
             }
-            let (floor, ceil) = if room[i] {
-                let r = hash(label[i] as u32, 0, seed);
+            let (floor, ceil) = if let Some(room) = labels[i] {
+                let r = hash(room as u32, 0, seed);
                 let base = OFFSETS[(r % OFFSETS.len() as u32) as usize];
                 let height = 1.5 + STEP * ((r >> 8) % 4) as f32;
                 let feature = match (r >> 16) % 4 {
                     0 if middle[i] => 2.0 * STEP,  // dais
-                    1 if middle[i] => -2.0 * STEP, // pit
+                    1 if middle[i] => {
+                        pit[i] = true;
+                        -PIT_DEPTH   
+                    }
                     _ => 0.0,
                 };
                 (base + feature, base + height)
@@ -152,7 +203,67 @@ fn dungeon(map: &Map, seed: u32) -> Vec<Cell> {
             };
             Cell { floor, ceil: ceil.max(floor + MIN_HEADROOM) }
         })
-        .collect()
+        .collect();
+
+    let mut seen = vec![false; n];
+    for start in 0..n {
+        if !pit[start] || seen[start] {
+            continue;
+        }
+        let mut blob = Vec::new();
+        seen[start] = true;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            blob.push(i);
+            for j in neighbors(map, i) {
+                if pit[j] && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        blob.sort_unstable();
+        let edge = blob.iter().copied().find(|&i| neighbors(map, i).any(|j| !pit[j] && tile_def(map.tiles[j]).walkable));
+        if let Some(ramp) = edge {
+            pit[ramp] = false;
+            cells[ramp].floor += PIT_DEPTH / 2.0;
+        }
+    }
+    cells
+}
+
+fn neighbors(map: &Map, idx: usize) -> impl Iterator<Item = usize> + '_ {
+    let (x, y) = (idx as i32 % map.width, idx as i32 / map.width);
+    (-1..=1)
+        .flat_map(move |dy| (-1..=1).map(move |dx| (x + dx, y + dy)))
+        .filter(move |&(nx, ny)| (nx, ny) != (x, y) && nx >= 0 && ny >= 0 && nx < map.width && ny < map.height)
+        .map(|(nx, ny)| map.xy_idx(nx, ny))
+}
+
+fn make_climbable(map: &Map, cells: &mut [Cell], pit: &[bool]) {
+    let walkable = |i: usize| tile_def(map.tiles[i]).walkable && !tile_def(map.tiles[i]).opaque;
+    loop {
+        let mut changed = false;
+        for i in 0..cells.len() {
+            if !walkable(i) {
+                continue;
+            }
+            for j in neighbors(map, i) {
+                if walkable(j) && cells[j].floor - cells[i].floor > MAX_CLIMB + 1e-3 && !(pit[i] && !pit[j]) {
+                    cells[i].floor = cells[j].floor - MAX_CLIMB;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for c in cells.iter_mut() {
+        if c.ceil.is_finite() {
+            c.ceil = c.ceil.max(c.floor + MIN_HEADROOM);
+        }
+    }
 }
 
 pub fn closed_door(map: &Map, cells: &[Cell], idx: usize) -> Cell {
@@ -227,6 +338,45 @@ mod tests {
             }
         }
         map
+    }
+
+    #[test]
+    fn steps_climb_fall_and_high_ground() {
+        assert_eq!(step(0.0, MAX_CLIMB), Step::Walk);
+        assert_eq!(step(0.0, MAX_CLIMB + STEP), Step::TooHigh);
+        assert_eq!(step(SAFE_DROP, 0.0), Step::Walk, "a safe drop is just a step");
+        assert_eq!(step(0.75, 0.0), Step::Fall(2));
+        assert_eq!(step(1.5, 0.0), Step::Fall(5));
+        assert_eq!(high_ground_bonus(0.25, 0.0), 1);
+        assert_eq!(high_ground_bonus(0.0, 0.25), -1);
+        assert_eq!(high_ground_bonus(0.125, 0.0), 0);
+    }
+ 
+    #[test]
+    fn cliffs_are_smoothed_into_steps_but_pits_keep_their_drop() {
+        // A corridor of floor along y = 1: x = 1..8.
+        let mut map = Map::new(4, 10, 3, "cliff");
+        for x in 1..9 {
+            let i = map.xy_idx(x, 1);
+            map.tiles[i] = TileType::Floor;
+        }
+        let mut cells = vec![Cell { floor: 0.0, ceil: 3.0 }; 30];
+        // A cliff 1.5 high at x = 5, and a pit at x = 2.
+        for x in 5..9 {
+            cells[map.xy_idx(x, 1)].floor = 1.5;
+        }
+        cells[map.xy_idx(2, 1)].floor = -0.75;
+        let mut pit = vec![false; 30];
+        pit[map.xy_idx(2, 1)] = true;
+        make_climbable(&map, &mut cells, &pit);
+        for x in 1..8 {
+            let (a, b) = (cells[map.xy_idx(x, 1)].floor, cells[map.xy_idx(x + 1, 1)].floor);
+            if x != 1 && x != 2 {
+                assert!((b - a).abs() <= MAX_CLIMB + 1e-3, "x {x}: {a} -> {b}");
+            }
+        }
+        assert_eq!(cells[map.xy_idx(5, 1)].floor, 1.5, "the high ground stays high");
+        assert_eq!(cells[map.xy_idx(2, 1)].floor, -0.75, "the pit stays a pit");
     }
 
     #[test]

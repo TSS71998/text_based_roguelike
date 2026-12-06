@@ -20,7 +20,7 @@ pub const LAYERS: [LayerKind; 4] = [
         w: FP_VIEWPORT.2,
         h: FP_VIEWPORT.3,
         width: VIEW3D_SIZE.0,
-        height: VIEW3D_SIZE.0,
+        height: VIEW3D_SIZE.1,
     },
     LayerKind::Fancy,
     LayerKind::Sparse,

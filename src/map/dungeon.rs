@@ -112,7 +112,7 @@ fn transition_to_new_map(ecs: &mut World, new_depth: i32) -> Vec<Map> {
     }
     {
         let map = &mut builder.build_data.map;
-        map.cells = super::heights::build(map, super::Theme::for_depth(new_depth));
+        dress(map, super::Theme::for_depth(new_depth));
         map.area = ecs.write_resource::<MasterDungeonMap>().allocate_area();
     }
     let mapgen_history = builder.build_data.history.clone();
@@ -187,6 +187,14 @@ fn transition_to_existing_map(ecs: &mut World, new_depth: i32, offset: i32) {
     if let Some(vs) = vs {
         vs.dirty = true;
     }
+}
+
+pub fn dress(map: &mut Map, theme: super::Theme) {
+    map.cells = super::heights::build(map, theme);
+    map.surfaces = super::surfaces::build(map, theme);
+    map.ambient = super::atmosphere::ambient_levels(map, theme);
+    map.atmosphere = super::Atmosphere::for_theme(theme);
+    map.outdoors = theme.has_sky();
 }
 
 pub fn freeze_level_entities(ecs: &mut World) {

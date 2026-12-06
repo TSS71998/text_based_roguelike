@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub const SIZE: usize = 64;
@@ -14,7 +15,103 @@ impl Texture {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct TextureId(pub u16);
+
+#[derive(Default)]
 pub struct Textures {
+    list: Vec<Texture>,
+    names: Vec<String>,
+    by_name: HashMap<String, TextureId>
+}
+
+impl Textures {
+    pub fn get(&self, id: TextureId) -> &Texture {
+        self.list.get(id.0 as usize).unwrap_or(&self.list[0])
+    }
+
+    pub fn find(&self, name: &str) -> Option<TextureId> {
+        self.by_name.get(name).copied()
+    }
+
+    pub fn name(&self, id: TextureId) -> &str {
+        self.names.get(id.0 as usize).map_or(MISSING, |n| n.as_str())
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    fn add(&mut self, name: &str, texture: Texture) {
+        match self.find(name) {
+            Some(id) => self.list[id.0 as usize] = texture,
+            None => {
+                self.by_name.insert(name.to_string(), TextureId(self.list.len() as u16));
+                self.list.push(texture);
+                self.names.push(name.to_string());
+            }
+        }
+    }
+}
+
+pub const MISSING: &str = "missing";
+
+pub fn id(name: &str) -> TextureId {
+    get().find(name).unwrap_or_default()
+}
+
+include!(concat(env!("OUT DIR"), "/bundled_textures.rs"));
+
+pub fn from_png(data: &[u8]) -> Result<Texture, String> {
+    let img = crate::engine::png::decode(data)?;
+    if img.width == 0 || img.height == 0 {
+        return Err("empty image".into())
+    }
+    let px = (0..SIZE * SIZE)
+        .map(|i| {
+            let (x, y) = (i % SIZE * img.width / SIZE, i / SIZE * img.height / SIZE);
+            let p = &img.rgba[(y * img.width + x) * 4..];
+            (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2])
+        })
+        .collect();
+    Ok(Texture { px })
+}
+
+fn registry() -> Textures {
+    let mut textures = Textures::default();
+    textures.add(MISSING, make(|x, y| if (x / 8 + y / 8) % 2 == 0 { 0xFF00FF } else { 0x200020 }));
+    let b = build();
+    for (name, texture) in [
+        ("brick", b.brick),
+        ("stone", b.stone),
+        ("planks_wall", b.planks_wall),
+        ("hedge", b.hedge),
+        ("door", b.door),
+        ("flagstone", b.flagstone),
+        ("cave_floor", b.cave_floor),
+        ("dirt", b.dirt),
+        ("cobble", b.cobble),
+        ("grass", b.grass),
+        ("gravel", b.gravel),
+        ("water", b.water),
+        ("planks_floor", b.planks_floor),
+        ("stairs_down", b.stairs_down),
+        ("stairs_up", b.stairs_up),
+        ("ceiling_stone", b.ceiling_stone),
+        ("ceiling_cave", b.ceiling_cave),
+    ] {
+        textures.add(name, texture);
+    }
+    for (name, data) in BUNDLED {
+        match from_png(data) {
+            Ok(texture) => textures.add(name, texture),
+            Err(e) => crate::engine::log(&format!("texture {name}.png: {e}")),
+        }
+    }
+    textures
+}
+
+struct Builtins {
     pub brick: Texture,
     pub stone: Texture,
     pub planks_wall: Texture,
@@ -36,7 +133,7 @@ pub struct Textures {
 
 pub fn get() -> &'static Textures {
     static TEXTURES: OnceLock<Textures> = OnceLock::new();
-    TEXTURES.get_or_init(build)
+    TEXTURES.get_or_init(registry)
 }
 
 fn hash(x: i32, y: i32, seed: u32) -> u32 {
@@ -94,8 +191,8 @@ fn bond(x: usize, y: usize, block_w: usize, row_h: usize) -> (i32, i32, usize) {
     (col as i32, row as i32, edge)
 }
 
-fn build() -> Textures {
-    Textures {
+fn build() -> Builtins {
+    Builtins {
         brick: make(|x, y| {
             let (bx, by, edge) = bond(x, y, 16, 8);
             if edge == 0 {
@@ -252,12 +349,14 @@ mod tests {
     #[test]
     fn textures_are_full_size_and_not_flat() {
         let t = get();
-        for (name, tex) in [("brick", &t.brick), ("stone", &t.stone), ("cobble", &t.cobble), ("water", &t.water), ("door", &t.door)] {
+        for name in ["brick", "stone", "cobble", "water", "door"] {
+            let tex = t.get(id(name));
             assert_eq!(tex.px.len(), SIZE * SIZE, "{name}");
             let distinct: std::collections::HashSet<u32> = tex.px.iter().copied().collect();
             assert!(distinct.len() > 20, "{name} has only {} colours", distinct.len());
         }
-        assert_eq!(t.brick.at(SIZE, SIZE), t.brick.at(0, 0), "wraps");
+        let brick = t.get(id("brick"));
+        assert_eq!(brick.at(SIZE, SIZE), brick.at(0, 0), "wraps");
     }
 
     #[test]
@@ -267,5 +366,32 @@ mod tests {
             let b = value(SIZE as f32, i as f32, 8, 5);
             assert!((a - b).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn textures_are_found_by_name_and_unknown_names_show_the_missing_texture() {
+        let t = get();
+        let brick = id("brick");
+        assert_eq!(t.name(brick), "brick");
+        assert_ne!(brick, id("stone"));
+        assert_eq!(id("no such texture"), id(MISSING));
+        assert_eq!(t.get(id(MISSING)).at(0, 0), 0xFF00FF);
+    }
+ 
+    #[test]
+    fn bundled_pngs_are_registered() {
+        for (name, _) in BUNDLED {
+            let tid = get().find(name).unwrap_or_else(|| panic!("{name} not registered"));
+            assert_ne!(get().get(tid).at(0, 0), 0xFF00FF, "{name} decoded");
+        }
+    }
+ 
+    #[test]
+    fn pngs_of_any_size_become_64_square_textures() {
+        // A 2x2 PNG: red, green / blue, white. Scaled up, each quarter is one colour.
+        let rgba = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+        let tex = from_png(&crate::engine::png::encode(2, 2, &rgba)).unwrap();
+        assert_eq!((tex.at(0, 0), tex.at(63, 0), tex.at(0, 63), tex.at(63, 63)), (0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF));
+        assert!(from_png(b"not a png").is_err());
     }
 }

@@ -1,4 +1,5 @@
 use crate::engine::{Ctx, Direction, Point};
+use crate::map::heights;
 use crate::{Facing, Faction, actions::Action, raws::Reaction, render::ViewMode};
 use specs::prelude::*;
 
@@ -26,6 +27,8 @@ pub fn try_move_player(delta_x: i32, delta_y: i32, ecs: &mut World) -> RunState 
     let mut result = RunState::AwaitingInput;
 
     let mut swap_entities: Vec<(Entity, i32, i32)> = Vec::new();
+    let mut height_note: Option<&str> = None;
+    let mut fall: Option<(Entity, i32)> = None;
 
     for (entity, _player, pos, viewshed) in
         (&entities, &players, &mut positions, &mut viewsheds).join()
@@ -38,6 +41,8 @@ pub fn try_move_player(delta_x: i32, delta_y: i32, ecs: &mut World) -> RunState 
             return RunState::AwaitingInput;
         }
         let destination_idx = map.xy_idx(pos.x + delta_x, pos.y + delta_y);
+        let from_idx = map.xy_idx(pos.x, pos.y);
+        let step = map.step_between(from_idx, destination_idx);
 
         result = crate::spatial::for_each_tile_content_with_gamemode(
             destination_idx,
@@ -56,6 +61,10 @@ pub fn try_move_player(delta_x: i32, delta_y: i32, ecs: &mut World) -> RunState 
                     }
                 }
                 if !hostile {
+                    if step != heights::Step::Walk || map.step_between(destination_idx, from_idx) != heights::Step::Walk {
+                        height_note = Some("You can't trade places across that ledge.");
+                        return Some(RunState::AwaitingInput)
+                    }
                     swap_entities.push((potential_target, pos.x, pos.y));
 
                     pos.x = min(map.width - 1, max(0, pos.x + delta_x));
@@ -97,7 +106,12 @@ pub fn try_move_player(delta_x: i32, delta_y: i32, ecs: &mut World) -> RunState 
             },
         );
 
-        if !crate::spatial::is_blocked(destination_idx) {
+        if !crate::spatial::is_blocked(destination_idx) && step == heights::Step::TooHigh {
+            height_note = Some("That ledge is too high to climb.");
+        } else if !crate::spatial::is_blocked(destination_idx) {
+            if let heights::Step::Fall(damage) =step {
+                fall = Some((entity, damage));
+            }
             let old_idx = map.xy_idx(pos.x, pos.y);
             pos.x = min(map.width - 1, max(0, pos.x + delta_x));
             pos.y = min(map.height - 1, max(0, pos.y + delta_y));
@@ -130,6 +144,14 @@ pub fn try_move_player(delta_x: i32, delta_y: i32, ecs: &mut World) -> RunState 
             crate::spatial::move_entity(m.0, old_idx, new_idx);
             result = RunState::Ticking;
         }
+    }
+
+    if let Some(note) = height_note {
+        ecs.fetch_mut::<GameLog>().entries.push(note.to_string());
+    }
+    if let Some((entity, damage)) = fall {
+        crate::SufferDamage::new_damage(&mut ecs.write_storage::<crate::SufferDamage>(), entity, damage, false);
+        ecs.fetch_mut::<GameLog>().entries.push(format!("You drop down and land hard, taking {damage} damage."));
     }
 
     result

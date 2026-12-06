@@ -8,6 +8,9 @@ pub use themes::*;
 pub mod dungeon;
 pub use dungeon::*;
 pub mod heights;
+pub mod surfaces;
+pub mod atmosphere;
+pub use atmosphere::Atmosphere;
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Map {
@@ -24,9 +27,21 @@ pub struct Map {
     pub light: Vec<crate::engine::RGB>,
     pub area: AreaId,
     pub cells: Vec<heights::Cell>,
+    #[serde(skip)]
+    pub surfaces: Vec<surfaces::Surface>,
+    pub ambient: Vec<u8>,
+    pub atmosphere: Atmosphere
 }
 
 impl Map {
+    pub fn floor_height(&self, idx: usize) -> f32 {
+        self.cells.get(idx).map_or(0.0, |c| c.floor)
+    }
+
+    pub fn step_between(&self, from: usize, to: usize) -> heights::Step {
+        heights::step(self.floor_height(from), self.floor_height(to))
+    }
+
     pub fn xy_idx(&self, x: i32, y: i32) -> usize {
         (y as usize * self.width as usize) + x as usize
     }
@@ -56,6 +71,9 @@ impl Map {
             light: vec![crate::engine::RGB::from_f32(0.0, 0.0, 0.0); map_tile_count],
             area: AreaId(0),
             cells: Vec::new(),
+            surfaces: Vec::new(),
+            ambient: Vec::new(),
+            atmosphere: Atmosphere::default()
         }
     }
 }
@@ -95,7 +113,8 @@ impl BaseMap for Map {
             if nx < 1 || nx > self.width - 1 || ny < 1 || ny > self.height - 1 {
                 return false;
             }
-            !spatial.is_blocked(self.xy_idx(nx, ny))
+            let to = self.xy_idx(nx, ny);
+            !spatial.is_blocked(to) && self.step_between(idx, to) == heights::Step::Walk
         };
 
         // Cardinal directions

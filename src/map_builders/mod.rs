@@ -327,6 +327,62 @@ fn random_starting_position(rng: &mut RandomNumberGenerator) -> (XStart, YStart)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reach(map: &Map, start: usize, ok: impl Fn(usize, usize) -> bool) -> Vec<bool> {
+        let mut seen = vec![false; map.tiles.len()];
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i as i32 % map.width, i as i32 / map.width);
+            for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= map.width || ny >= map.height {
+                    continue;
+                }
+                let j = map.xy_idx(nx, ny);
+                if !seen[j] && crate::tile_walkable(map.tiles[j]) && ok(i, j) {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        seen
+    }
+ 
+    #[test]
+    fn heights_never_cut_off_part_of_a_level() {
+        use crate::map::heights::{self, Step};
+        crate::raws::load_raws();
+        let (mut pits, mut checked) = (0, 0);
+        for seed in 0..40 {
+            let mut rng = crate::engine::RandomNumberGenerator::seeded(seed);
+            let depth = 1 + (seed as i32 % 9);
+            let mut builder = level_builder(depth, &mut rng, 80, 50);
+            builder.build_map(&mut rng);
+            let mut map = builder.build_data.map.clone();
+            map.cells = heights::build(&map, crate::Theme::for_depth(depth));
+            let Some(start) = builder.build_data.starting_position.as_ref().map(|p| map.xy_idx(p.x, p.y)) else { continue };
+            checked += 1;
+            // The player climbs ordinary steps and may jump down; to come back they need a way up.
+            let player = |a: usize, b: usize| map.step_between(a, b) != Step::TooHigh;
+            let flat = reach(&map, start, |_, _| true);
+            let there = reach(&map, start, player);
+            let back = reach(&map, start, |a, b| player(b, a));
+            for i in 0..map.tiles.len() {
+                if flat[i] {
+                    assert!(there[i] && back[i], "seed {seed} depth {depth}: tile {i} cut off (reach {} / return {})", there[i], back[i]);
+                }
+            }
+            // Count the one-way drops (into pits), to be sure the feature appears.
+            let w = map.width as usize;
+            pits += (w..map.tiles.len() - w)
+                .filter(|&i| crate::tile_walkable(map.tiles[i]))
+                .filter(|&i| [i - 1, i + 1, i - w, i + w].into_iter().any(|j| crate::tile_walkable(map.tiles[j]) && matches!(map.step_between(i, j), Step::Fall(_))))
+                .count();
+        }
+        assert!(checked >= 30, "only {checked} levels had a start to check from");
+        assert!(pits > 0, "no level had a pit to jump into");
+    }
  
     #[test]
     fn every_builder_keeps_the_level_depth() {

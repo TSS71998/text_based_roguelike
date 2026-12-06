@@ -1,10 +1,12 @@
 use crate::map::heights::{self, Cell, EYE};
-use super::textures::{self, Texture, Textures, SIZE};
+use crate::map::surfaces::{self, Surface};
+use crate::map::Atmosphere;
+use super::textures::{self, Texture, TextureId, Textures, SIZE};
 use super::{FP_VIEWPORT, UI_LAYER, VIEW3D_LAYER};
 use crate::engine::framebuffer::{blend, pack};
 use crate::engine::{font::Font, framebuffer::Framebuffer, Ctx, Direction, Point, RGB, RGBA};
 use crate::presentation::{EffectKind, Presentation};
-use crate::{tile_def, Door, Facing, Hidden, Map, ParticleLifetime, Position, Renderable, Theme, TileShape, TileType};
+use crate::{tile_def, Door, Facing, Hidden, Map, ParticleLifetime, Position, Renderable, Theme, TileType};
 use specs::prelude::*;
 use std::f32::consts::{PI, TAU};
 
@@ -38,46 +40,9 @@ impl Camera  {
     }
 }
 
-impl Theme {
-    fn fade_distance(self) -> f32 {
-        if self.has_sky() { 22.0 } else { 14.0 }
-    }
-
-    fn fog(self) -> u32 {
-        match self {
-            Theme::Town | Theme::Forest => pack(SKY_HORIZON),
-            Theme::Cavern => pack(RGB::from_f32(0.06, 0.09, 0.12)),
-            Theme::Dungeon => pack(RGB::from_f32(0.09, 0.065, 0.045))
-        }
-    }
-
-    fn wall(self, t: &'static Textures) -> &'static Texture {
-        match self {
-            Theme::Town => &t.planks_wall,
-            Theme::Forest => &t.hedge,
-            Theme::Cavern => &t.stone,
-            Theme::Dungeon => &t.brick
-        }
-    }
-
-    fn step(self, t: &'static Textures) -> &'static Texture {
-        match self {
-            Theme::Town | Theme::Forest => &t.dirt,
-            Theme::Cavern | Theme::Dungeon => &t.stone
-        }
-    }
-
-    fn ground(self, t: &'static Textures) -> &'static Texture {
-        match self {
-            Theme::Town | Theme::Forest => &t.dirt,
-            Theme::Cavern => &t.cave_floor,
-            Theme::Dungeon => &t.flagstone
-        }
-    }
+fn pack_u8([r, g, b]: [u8; 3]) -> u32 {
+    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
 }
-
-const SKY_TOP: RGB = RGB::from_f32(0.01, 0.02, 0.08);
-const SKY_HORIZON: RGB = RGB::from_f32(0.10, 0.13, 0.28);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Lit {
@@ -113,6 +78,7 @@ fn add_q(dst: u32, c: u32, k: u32) -> u32 {
     let ch = |s: u32| ((((dst >> s) & 0xFF) + ((((c >> s) & 0xFF) * k) >> 8)).min(255)) << s;
     ch(16) | ch(8) | ch(0)
 }
+
 #[inline]
 fn bilerp(c00: u32, c10: u32, c01: u32, c11: u32, wu: u32, wv: u32) -> u32 {
     let top = c00 * (256 - wu) + c10 * wu;
@@ -120,8 +86,8 @@ fn bilerp(c00: u32, c10: u32, c01: u32, c11: u32, wu: u32, wv: u32) -> u32 {
     (top * (256 - wv) + bottom * wv) >> 16
 }
 
-fn fade_at(dist: f32, theme: Theme) -> u32 {
-    let t = (1.0 - dist / theme.fade_distance()).clamp(0.0, 1.0);
+fn fade_at(dist: f32, fade_distance: f32) -> u32 {
+    let t = (1.0 - dist / fade_distance).clamp(0.0, 1.0);
     ((t * t * (3.0 - 2.0 * t) * 0.85 + 0.15 * t) * 256.0) as u32
 }
 
@@ -222,9 +188,12 @@ struct View<'a> {
     shades: Vec<TileShade>,
     corners: Corners,
     cells: Vec<Cell>,
-    theme: Theme,
-    fog: u32, 
+    surfaces: Vec<Surface>,
+    fog: u32,
+    sky: Option<(u32, u32)>,
+    fade_distance: f32,
     tex: &'static Textures,
+    door_tex: TextureId,
     pos: (f32, f32),
     eye: f32,
     dir: (f32, f32),
@@ -239,15 +208,21 @@ impl<'a> View<'a> {
         let lit = tile_lighting(map);
         let blocks = |idx: usize| tile_def(map.tiles[idx]).opaque || map.view_blocked.get(idx).copied().unwrap_or(false);
         let corners = Corners::build(map, &lit, blocks);
+        let dressed = map.surfaces.len() == map.tiles.len();
+        let atmosphere = if dressed { map.atmosphere } else { Atmosphere::for_theme(theme) };
+        let sky = atmosphere.sky.map(|(top, horizon)| (pack_u8(top), pack_u8(horizon)));
         let mut v = View {
             map,
             lit,
             shades: Vec::new(),
             corners,
-            cells: area_cells(map, theme),
-            theme,
-            fog: theme.fog(),
+            cells: area_cells(map, theme, sky.is_some()),
+            surfaces: if dressed { map.surfaces.clone() } else { surfaces::build(map, theme) },
+            fog: pack_u8(atmosphere.fog),
+            sky,
+            fade_distance: atmosphere.fade_distance,
             tex: textures::get(),
+            door_tex: textures::id("door"),
             pos,
             eye: 0.0,
             dir: (angle.cos(), angle.sin()),
@@ -260,9 +235,10 @@ impl<'a> View<'a> {
         v.shades = (0..map.tiles.len())
             .map(|i| {
                 let tile = map.tiles[i];
+                let surface = v.surfaces[i];
                 TileShade {
-                    floor: v.floor_texture(i),
-                    ceil: v.ceiling_texture(tile),
+                    floor: v.tex.get(if v.sky.is_some() && v.door(i) { v.door_tex } else { surface.floor }),
+                    ceil: v.cells[i].ceil.is_finite().then(|| v.tex.get(surface.ceil)),
                     lit: v.lit[i],
                     water: matches!(tile, TileType::ShallowWater | TileType::DeepWater),
                     deep: tile == TileType::DeepWater
@@ -288,54 +264,21 @@ impl<'a> View<'a> {
     }
 
     fn solid(&self, idx: usize) -> bool {
-        !self.theme.has_sky() && (tile_def(self.map.tiles[idx]).opaque || self.map.view_blocked.get(idx).copied().unwrap_or(false))
+        self.sky.is_none() && (tile_def(self.map.tiles[idx]).opaque || self.map.view_blocked.get(idx).copied().unwrap_or(false))
     }
 
     fn floor_at(&self, (x, y): (f32, f32)) -> f32 {
         self.idx(x.floor() as i32, y.floor() as i32).map_or(0.0, |i| self.cells[i].floor)
     }
 
-    fn wall_texture(&self, idx: usize, step: bool) -> &'static Texture {
-        let t = self.tex;
-        if self.door(idx) {
-            &t.door
-        } else if tile_def(self.map.tiles[idx]).shape == TileShape::Column {
-            &t.stone
-        } else if step && !tile_def(self.map.tiles[idx]).opaque {
-            self.theme.step(t)
-        } else {
-            self.theme.wall(t)
-        }
-    }
-
-    fn floor_texture(&self, idx: usize) -> &'static Texture {
-        let t = self.tex;
-        match self.map.tiles[idx] {
-            _ if self.theme.has_sky() && (tile_def(self.map.tiles[idx]).opaque || self.door(idx)) => self.theme.wall(t),
-            TileType::Road => &t.cobble,
-            TileType::Grass => &t.grass,
-            TileType::ShallowWater | TileType::DeepWater => &t.water,
-            TileType::WoodFloor | TileType::Bridge => &t.planks_floor,
-            TileType::Gravel => &t.gravel,
-            TileType::DownStairs => &t.stairs_down,
-            TileType::UpStairs => &t.stairs_up,
-            _ => self.theme.ground(t)
-        }
-    }
-
-    fn ceiling_texture(&self, tile: TileType) -> Option<&'static Texture> {
-        match self.theme {
-            Theme::Town if tile == TileType::WoodFloor => Some(&self.tex.planks_floor),
-            Theme::Town | Theme::Forest => None,
-            Theme::Cavern => Some(&self.tex.ceiling_cave),
-            Theme::Dungeon => Some(&self.tex.ceiling_stone),
-        }
+    fn wall_texture(&self, idx: usize) -> &'static Texture {
+        self.tex.get(if self.door(idx) { self.door_tex } else { self.surfaces[idx].wall })
     }
 }
 
-fn area_cells(map: &Map, theme: Theme) -> Vec<Cell> {
+fn area_cells(map: &Map, theme: Theme, sky: bool) -> Vec<Cell> {
     let mut cells = if map.cells.len() == map.tiles.len() { map.cells.clone() } else { heights::build(map, theme) };
-    if theme.has_sky() {
+    if sky {
         for (i, blocked) in map.view_blocked.iter().enumerate() {
             if *blocked && !tile_def(map.tiles[i]).opaque {
                 cells[i] = heights::closed_door(map, &cells, i);
@@ -408,13 +351,13 @@ pub fn render(ecs: &World, ctx: &mut Ctx) {
 }
 
 fn projection(fb: &Framebuffer) -> f32 {
-    (fb.width as f32 / 2.0) / V_TAN
+    (fb.height as f32 / 2.0) / V_TAN
 }
 
 fn draw_world(v: &View, fb: &mut Framebuffer) -> Vec<f32> {
     let (w, h) = (fb.width, fb.height);
     let horizon = h / 2;
-    let sky = v.theme.has_sky().then(|| (sky_columns(v, w), (0..horizon).map(|y| sky_gradient(y, horizon)).collect::<Vec<_>>()));
+    let sky = v.sky.map(|(top, bottom)| (sky_columns(v, w), (0..horizon).map(|y| sky_gradient(y, horizon, top, bottom)).collect::<Vec<_>>()));
     let mut pixels = vec![0u32; w * h];
     let mut depths = vec![f32::MAX; w * h];
     let frame = Frame::new(v, fb);
@@ -462,14 +405,14 @@ impl Frame {
     fn new(v: &View, fb: &Framebuffer) -> Frame {
         let (w, h) = (fb.width, fb.height);
         let horizon = (h / 2) as f32;
-        let steps = (v.theme.fade_distance() * FADE_RES) as usize + 2;
+        let steps = (v.fade_distance * FADE_RES) as usize + 2;
         Frame {
             w,
             h,
             proj: projection(fb),
             horizon,
             inv_row: (0..h).map(|y| 1.0 / (y as f32 + 0.5 - horizon)).collect(),
-            fades: (0..steps).map(|i| fade_at(i as f32 / FADE_RES, v.theme)).collect(),
+            fades: (0..steps).map(|i| fade_at(i as f32 / FADE_RES, v.fade_distance)).collect(),
             flow: ((v.time * 6.0) as usize, (v.time * 3.0) as usize),
             straight: ((1.0 - OCCLUSION * 0.5) * 256.0) as u32,
         }
@@ -607,14 +550,14 @@ fn draw_column(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, x: usize)
         let there = v.cells[next];
         if v.solid(next) {
             let span = (top, bottom);
-            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, false), span, (here.floor, here.ceil), here.floor);
+            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next), span, (here.floor, here.ceil), here.floor);
             return;
         }
         if there.floor > here.floor {
             // Riser of a step up (or the side of a block under the sky).
             let y_step = f.y_of(v, there.floor, far);
             let span = (y_step.max(top), f.y_of(v, here.floor, far).min(bottom));
-            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, true), span, (here.floor, f32::INFINITY), here.floor);
+            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next), span, (here.floor, f32::INFINITY), here.floor);
             bottom = bottom.min(y_step);
         }
         if there.ceil < here.ceil {
@@ -623,7 +566,7 @@ fn draw_column(v: &View, col: &mut [u32], dcol: &mut [f32], f: &Frame, x: usize)
             let y_drop = f.y_of(v, there.ceil, far);
             let span = (f.y_of(v, upper, far).max(top), y_drop.min(bottom));
             let corner = if here.ceil.is_finite() { here.ceil } else { f32::INFINITY };
-            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next, false), span, (f32::NEG_INFINITY, corner), here.floor);
+            draw_wall(v, col, dcol, f, &cross, next, v.wall_texture(next), span, (f32::NEG_INFINITY, corner), here.floor);
             top = top.max(y_drop);
         }
         if top >= bottom {
@@ -759,9 +702,9 @@ fn sky_columns(v: &View, w: usize) -> Vec<f32> {
     (0..w).map(|x| v.angle + ((2.0 * x as f32 / w as f32 - 1.0) * v.plane_half).atan()).collect()
 }
 
-fn sky_gradient(y: usize, horizon: usize) -> u32 {
+fn sky_gradient(y: usize, horizon: usize, top: u32, bottom: u32) -> u32 {
     let t = y as f32 / horizon as f32; // 0 at the top, 1 at the horizon
-    pack(SKY_TOP.lerp(SKY_HORIZON, t * t))
+    pack(crate::engine::framebuffer::unpack(top).lerp(crate::engine::framebuffer::unpack(bottom), t * t))
 }
 
 fn sky_pixel(cols: &[f32], base: u32, x: usize, y: usize) -> u32 {
@@ -899,7 +842,7 @@ fn draw_billboards(v: &View, fb: &mut Framebuffer, font: &Font, zbuf: &[f32], bi
 
     for b in billboards {
         let d = b.depth;
-        let fade = fade_at(d, v.theme);
+        let fade = fade_at(d, v.fade_distance);
         let light = v.corners.light_at(b.world.0, b.world.1, mw, mh).map(|c| c.max((SPRITE_MIN_LIGHT * 256.0) as u32));
         match &b.kind {
             BillboardKind::Sprite { glyph, color, item, flash, bob } => {
@@ -1209,11 +1152,11 @@ mod tests {
  
     #[test]
     fn fog_replaces_black_at_distance() {
-        let fog = Theme::Cavern.fog();
+        let fog = pack_u8(Atmosphere::for_theme(Theme::Cavern).fog);
         assert_eq!(fog_q(0xFFFFFF, fog, 256), 0xFFFFFF, "no fade: unchanged");
         assert_eq!(fog_q(0xFFFFFF, fog, 0), fog, "fully faded: fog colour");
-        assert_eq!(fade_at(0.0, Theme::Dungeon), 256);
-        assert_eq!(fade_at(100.0, Theme::Dungeon), 0);
+        assert_eq!(fade_at(0.0, 14.0), 256);
+        assert_eq!(fade_at(100.0, 14.0), 0);
     }
 
     #[test]

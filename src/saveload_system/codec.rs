@@ -1,4 +1,6 @@
-use crate::map::{heights, AreaId, Map, TileType};
+use crate::map::surfaces::Surface;
+use crate::map::{heights, AreaId, Atmosphere, Map, TileType};
+use crate::render::textures::{self, TextureId};
 
 const MAX_TILES: usize = 1 << 24;
 
@@ -231,6 +233,63 @@ pub fn write_map(w: &mut ByteWriter, map: &Map) {
         w.varint_i(height_code(c.floor));
         w.varint_i(height_code(c.ceil));
     }
+    write_surfaces(w, &map.surfaces);
+    w.bytes(&map.ambient);
+    write_atmosphere(w, &map.atmosphere);
+}
+
+fn write_surfaces(w: &mut ByteWriter, surfaces: &[Surface]) {
+    let registry = textures::get();
+    let mut used: Vec<TextureId> = surfaces.iter().flat_map(|s| [s.floor, s.ceil, s.wall]).collect();
+    used.sort_by_key(|id| id.0);
+    used.dedup();
+    w.varint(used.len() as u64);
+    for id in &used {
+        w.str(registry.name(*id));
+    }
+    let index = |id: TextureId| used.binary_search_by_key(&id.0, |u| u.0).unwrap() as u64;
+    w.varint(surfaces.len() as u64);
+    for s in surfaces {
+        w.varint(index(s.floor));
+        w.varint(index(s.ceil));
+        w.varint(index(s.wall));
+    }
+}
+ 
+fn read_surfaces(r: &mut ByteReader, count: usize) -> DecodeResult<Vec<Surface>> {
+    let names = r.usize()?;
+    if names > count.saturating_mul(3) + 1 {
+        return Err(Corrupt("too many texture names"));
+    }
+    // A texture that no longer exists shows as the missing texture.
+    let ids = (0..names).map(|_| r.str().map(|n| textures::id(&n))).collect::<DecodeResult<Vec<_>>>()?;
+    let n = r.usize()?;
+    if n != 0 && n != count {
+        return Err(Corrupt("surface count does not match the map"));
+    }
+    let mut pick = || -> DecodeResult<TextureId> { ids.get(r.usize()?).copied().ok_or(Corrupt("bad texture index")) };
+    (0..n).map(|_| Ok(Surface { floor: pick()?, ceil: pick()?, wall: pick()? })).collect()
+}
+ 
+fn write_atmosphere(w: &mut ByteWriter, a: &Atmosphere) {
+    let rgb = |w: &mut ByteWriter, c: [u8; 3]| c.iter().for_each(|&v| w.u8(v));
+    rgb(w, a.fog);
+    w.bool(a.sky.is_some());
+    if let Some((top, horizon)) = a.sky {
+        rgb(w, top);
+        rgb(w, horizon);
+    }
+    w.varint((a.fade_distance * 8.0).round().max(0.0) as u64);
+    rgb(w, a.ambient);
+}
+ 
+fn read_atmosphere(r: &mut ByteReader) -> DecodeResult<Atmosphere> {
+    let rgb = |r: &mut ByteReader| -> DecodeResult<[u8; 3]> { Ok([r.u8()?, r.u8()?, r.u8()?]) };
+    let fog = rgb(r)?;
+    let sky = if r.bool()? { Some((rgb(r)?, rgb(r)?)) } else { None };
+    let fade_distance = r.varint()? as f32 / 8.0;
+    let ambient = rgb(r)?;
+    Ok(Atmosphere { fog, sky, fade_distance, ambient })
 }
 
 const SKY_CODE: i64 = i16::MAX as i64;
@@ -271,6 +330,12 @@ pub fn read_map(r: &mut ByteReader) -> DecodeResult<Map> {
         let ceil = height_from_code(r.varint_i()?);
         cells.push(heights::Cell { floor, ceil} );
     }
+    let surfaces = read_surfaces(r, count)?;
+    let ambient = r.bytes()?.to_vec();
+    if !ambient.is_empty() && ambient.len() != count {
+        return Err(Corrupt("light level count does not match the map"));
+    }
+    let atmosphere = read_atmosphere(r)?;
 
     Ok(Map {
         tiles,
@@ -285,7 +350,10 @@ pub fn read_map(r: &mut ByteReader) -> DecodeResult<Map> {
         outdoors,
         light: vec![crate::engine::RGB::from_f32(0.0, 0.0, 0.0); count],
         area,
-        cells
+        cells,
+        surfaces,
+        ambient,
+        atmosphere
     })
 }
 
@@ -357,5 +425,35 @@ mod tests {
         let back = read_map(&mut ByteReader::new(&w.buf)).unwrap();
         assert_eq!(back.area, AreaId(7));
         assert_eq!(back.cells, map.cells);
+    }
+    
+    #[test]
+    fn textures_light_and_atmosphere_round_trip_by_name() {
+        let mut map = Map::new(4, 5, 4, "Dressed");
+        crate::map::dress(&mut map, crate::Theme::Dungeon);
+        map.surfaces[3].floor = textures::id("marble");
+        map.atmosphere.fade_distance = 9.5;
+        let mut w = ByteWriter::default();
+        write_map(&mut w, &map);
+        let back = read_map(&mut ByteReader::new(&w.buf)).unwrap();
+        assert_eq!(back.surfaces, map.surfaces);
+        assert_eq!(back.ambient, map.ambient);
+        assert_eq!(back.atmosphere, map.atmosphere);
+        assert_eq!((back.cells.len(), back.ambient.len()), (20, 20));
+    }
+ 
+    #[test]
+    fn unknown_texture_names_load_as_the_missing_texture() {
+        // A save naming a texture this build does not have (say, a PNG since removed).
+        let mut w = ByteWriter::default();
+        w.varint(2);
+        w.str("brick");
+        w.str("long_gone");
+        w.varint(1);
+        for i in [0, 1, 0] {
+            w.varint(i);
+        }
+        let s = read_surfaces(&mut ByteReader::new(&w.buf), 1).unwrap();
+        assert_eq!(s[0], Surface { floor: textures::id("brick"), ceil: textures::id(textures::MISSING), wall: textures::id("brick") });
     }
 }
