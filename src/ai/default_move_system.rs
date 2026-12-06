@@ -60,10 +60,9 @@ impl<'a> System<'a> for DefaultMoveAI {
 
                     if x > 0 && x < map.width - 1 && y > 0 && y < map.height - 1 {
                         let dest_idx = map.xy_idx(x, y);
-                         let idx = map.xy_idx(pos.x, pos.y);
+                        let idx = map.xy_idx(pos.x, pos.y);
                         // Wanderers only take ordinary steps: no climbing ledges or jumping off them.
                         if !crate::spatial::is_blocked(dest_idx) && map.step_between(idx, dest_idx) == crate::map::heights::Step::Walk {
-                            let idx = map.xy_idx(pos.x, pos.y);
                             pos.x = x;
                             pos.y = y;
                             entity_moved

@@ -36,7 +36,7 @@ pub fn high_ground_bonus(attacker: f32, target: f32) -> i32 {
     let d = attacker - target;
     if d >= 2.0 * STEP - 1e-3 {
         1
-    } else if d <= 2.0 * STEP + 1e-3 {
+    } else if d <= -2.0 * STEP + 1e-3 {
         -1
     } else {
         0

@@ -60,7 +60,7 @@ pub fn id(name: &str) -> TextureId {
     get().find(name).unwrap_or_default()
 }
 
-include!(concat(env!("OUT DIR"), "/bundled_textures.rs"));
+include!(concat!(env!("OUT_DIR"), "/bundled_textures.rs"));
 
 pub fn from_png(data: &[u8]) -> Result<Texture, String> {
     let img = crate::engine::png::decode(data)?;
